@@ -5,7 +5,6 @@
 #   "pyarrow",
 #   "pymatgen",
 #   "huggingface_hub",
-#   "ijson",
 # ]
 # ///
 """Ingere o dump completo do Materials Project (all_mp_tasks) no dataset canonico.
@@ -33,7 +32,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import os
 import hashlib
 import io
 import json
@@ -43,52 +41,9 @@ import sys
 import time
 import urllib.request
 import zipfile
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
-
-def _available_cpus():
-    """vCPU reais do container (cota do cgroup), nao os cores do host.
-
-    os.cpu_count() devolve os cores do HOST (64), nao a cota do Job (8 no
-    cpu-upgrade): dimensionar o pool por ele cria 63 workers disputando 8
-    cores e o resultado fica mais lento que serial.
-    """
-    p = Path("/sys/fs/cgroup/cpu.max")
-    if p.exists():
-        try:
-            quota, period = p.read_text().split()
-            if quota != "max":
-                return max(1, int(int(quota) / int(period)))
-        except Exception:
-            pass
-    q = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
-    pr = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
-    if q.exists() and pr.exists():
-        try:
-            quota = int(q.read_text().strip())
-            period = int(pr.read_text().strip())
-            if quota > 0 and period > 0:
-                return max(1, int(quota / period))
-        except Exception:
-            pass
-    return max(1, os.cpu_count() or 1)
-
-
-def _worker_count(requested=0, reserve=1):
-    """Workers do pool: cota real menos os cores reservados ao processo pai.
-
-    O pai faz o trabalho serial (download, gzip, json.loads, pandas, upload),
-    entao reservar 1 core evita que ele espere escalonamento.
-    """
-    total = _available_cpus()
-    if requested and requested > 0:
-        return max(1, min(requested, total))
-    return max(1, total - reserve)
-
-
-
 import pandas as pd
 
 URL = "https://api.figshare.com/v2/file/download/43350447"
@@ -205,27 +160,29 @@ def infer_family(reduced):
     return "other"
 
 
-def _parse_keys(sub):
-    """Worker: converte um sub-dict colunar em linhas canonicas.
+def parse_entry(raw, source, version, sha):
+    """Converte uma entrada .json.gz (dict colunar) em linhas canonicas."""
+    from pymatgen.core import Lattice, Structure
 
-    Roda em processo separado (ProcessPoolExecutor). Recebe apenas a fatia das
-    chaves que lhe cabe, nao o shard inteiro, para o pickling ficar barato.
-    """
-    from pymatgen.core import Structure
+    obj = json.loads(gzip.decompress(raw))
+    if not isinstance(obj, dict) or "task_id" not in obj:
+        return pd.DataFrame()
 
-    ids = sub.get("task_id", {})
-    formulas = sub.get("formula_pretty", {})
-    calcs = sub.get("calcs_reversed", {})
+    ids = obj["task_id"]
+    formulas = obj.get("formula_pretty", {})
+    calcs = obj.get("calcs_reversed", {})
     rows = []
     for key in ids:
         tid = ids[key]
-        red = reduce_formula(formulas.get(key))
+        formula = formulas.get(key)
+        red = reduce_formula(formula)
         if not red:
             continue
         cr = calcs.get(key) or []
         if not cr:
             continue
-        out = (cr[0].get("output") or {})
+        c0 = cr[0]
+        out = c0.get("output") or {}
         cif = ""
         sg = ""
         try:
@@ -249,144 +206,6 @@ def _parse_keys(sub):
             "efermi": out.get("efermi"),
             "source_id": tid,
         })
-    return rows
-
-
-def _iter_column(dec, column):
-    """Itera uma coluna do dict colunar sem carregar o shard inteiro.
-
-    Recebe o buffer JA descomprimido (descomprimir uma vez so) e usa ijson em
-    streaming: o dict completo custaria centenas de MB a GB, o streaming
-    devolve um valor por vez.
-    """
-    import ijson
-
-    for _, value in ijson.kvitems(dec, column):
-        yield value
-
-
-def _parse_records(batch):
-    """Worker: converte uma lista de (task_id, formula, calcs) em linhas.
-
-    Recebe apenas o necessario por material (nao o dict colunar inteiro), o que
-    mantem o pickle pequeno e a memoria do worker limitada ao lote.
-    """
-    from pymatgen.core import Structure
-
-    rows = []
-    for tid, formula, cr in batch:
-        red = reduce_formula(formula)
-        if not red:
-            continue
-        if not cr:
-            continue
-        out = (cr[0].get("output") or {})
-        cif = ""
-        sg = ""
-        try:
-            st = Structure.from_dict(out["structure"])
-            cif = st.to(fmt="cif")
-            sg = str(st.get_space_group_info()[1])
-        except Exception:
-            cif = ""
-        eps = out.get("epsilon_static") or []
-        mag = (out.get("outcar") or {}).get("total_magnetization")
-        rows.append({
-            "formula_reduced": red,
-            "spacegroup": sg,
-            "structure_cif": cif,
-            "band_gap": out.get("bandgap"),
-            "formation_energy": out.get("energy_per_atom"),
-            "eps_static": eps[0] if isinstance(eps, list) and eps else np.nan,
-            "magmom": mag,
-            # efermi e a ENERGIA de Fermi (eV), nao a densidade de estados no
-            # nivel de Fermi. Vai em coluna propria; DOS_EF continua ausente.
-            "efermi": out.get("efermi"),
-            "source_id": tid,
-        })
-    return rows
-
-
-def _slice_columnar(obj, keys):
-    """Extrai um sub-dict colunar so com as chaves pedidas.
-
-    Copia apenas as chaves do lote, nunca o shard inteiro: calcs_reversed e o
-    grosso do payload e duplicar o dict por worker estoura a RAM do Job.
-    """
-    sub = {}
-    for col, val in obj.items():
-        if isinstance(val, dict):
-            sub[col] = {k: val[k] for k in keys if k in val}
-    return sub
-
-
-# Lote de chaves por tarefa enviada a um worker. Limita a memoria: cada
-# worker recebe so este pedaco de calcs_reversed, nunca o shard inteiro.
-# 200 e conservador de proposito: calcs_reversed carrega ionic_steps com
-# forcas e pode ter centenas de KB por material, entao o que importa e o
-# total EM VOO (workers x BATCH_KEYS), nao o tamanho do lote isolado.
-BATCH_KEYS = 200
-
-
-def parse_entry(raw, source, version, sha, pool=None, workers=1):
-    """Converte uma entrada .json.gz (dict colunar) em linhas canonicas.
-
-    A descompressao e o json.loads ficam no processo pai (sao C e rapidos); o
-    trabalho caro (pymatgen -> CIF, ~9 ms por material) vai para os workers.
-
-    O envio e feito em lotes de BATCH_KEYS chaves. Fatiar o shard inteiro por
-    worker (uma copia do dict por processo) estourava a RAM do Job: um shard de
-    156 MB comprimido vira centenas de MB de dict e cada copia duplica isso.
-    """
-    # Streaming com ijson em 3 passadas sobre o MESMO buffer comprimido.
-    # json.loads do shard inteiro criava um dict de ~13 GB (medido: 16,6 MB
-    # comprimido -> 1,4 GB de RSS) e o Job morria por SIGKILL no maior shard.
-    # Cada passada re-descomprime (0,2 s) e devolve so uma coluna por vez.
-    # gzip.GzipFile sobre o buffer comprimido: descomprime sob demanda em vez
-    # de materializar o shard inteiro descomprimido (que no maior shard passa
-    # de 1 GB e, somado aos lotes em voo, estourava a RAM do Job).
-    dec = gzip.GzipFile(fileobj=io.BytesIO(raw))
-    ids = list(_iter_column(dec, "task_id"))
-    if not ids:
-        return pd.DataFrame()
-    dec.seek(0)
-    formulas = list(_iter_column(dec, "formula_pretty"))
-    dec.seek(0)
-
-    rows = []
-    batch = []
-    # Nao adaptar para cima: o teto existe para limitar a memoria total em voo
-    # (workers x batch_size). Adaptar pelo tamanho do shard fazia o lote
-    # crescer ate o shard inteiro e o Job morrer por SIGKILL.
-    batch_size = BATCH_KEYS
-    pending = []
-
-    def _flush_wave():
-        nonlocal rows
-        if not pending:
-            return
-        if pool is not None and workers > 1:
-            for part in pool.map(_parse_records, pending):
-                rows.extend(part)
-        else:
-            for b in pending:
-                rows.extend(_parse_records(b))
-        pending.clear()
-
-    for i, calc in enumerate(_iter_column(dec, "calcs_reversed")):
-        if i >= len(ids):
-            break
-        batch.append((ids[i], formulas[i] if i < len(formulas) else None, calc))
-        if len(batch) >= batch_size:
-            pending.append(batch)
-            batch = []
-            if len(pending) >= workers:
-                _flush_wave()
-    if batch:
-        pending.append(batch)
-    _flush_wave()
-    del dec
-
     df = pd.DataFrame(rows)
     if df.empty:
         return df
@@ -517,8 +336,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--shards", default="all", help="all ou 0-4 ou 0,3,7")
     ap.add_argument("--repo", default=REPO)
-    ap.add_argument("--workers", type=int, default=0,
-                    help="processos de parse; 0 = vCPU-1 (deixa 1 core para o pai)")
     args = ap.parse_args()
 
     t0 = time.monotonic()
@@ -542,17 +359,6 @@ def main():
     sha = "figshare-43350447"
     uploader = BatchUploader(args.repo, "parts/mp_dump")
     total_rows = 0
-
-    # os.cpu_count() devolve os cores do HOST (64), nao a cota do container
-    # (8 no cpu-upgrade): dimensionar por ele cria 63 workers disputando 8
-    # cores. cpu_quota le a cota real do cgroup e reserva 1 core para o pai.
-    workers = _worker_count(args.workers)
-    pool = None
-    if workers > 1:
-        pool = ProcessPoolExecutor(max_workers=workers)
-        log.info("paralelizando com %d workers (cota=%d vCPU, host=%d)",
-                 workers, _available_cpus(), os.cpu_count() or 0)
-
     for n, idx in enumerate(chosen):
         e = entries[idx]
         log.info("[%d/%d] %s comp=%d", n + 1, len(chosen), e.filename, e.compress_size)
@@ -561,7 +367,7 @@ def main():
         except Exception as ex:
             log.error("leitura falhou %s: %s", e.filename, str(ex)[:150])
             continue
-        df = parse_entry(raw, "mp_dump", "v2022.10.28", sha, pool=pool, workers=workers)
+        df = parse_entry(raw, "mp_dump", "v2022.10.28", sha)
         del raw
         if df.empty:
             log.warning("entrada vazia %s", e.filename)
@@ -571,8 +377,6 @@ def main():
         uploader.add(df, "mp_dump-part-" + format(idx, "04d") + ".parquet")
         log.info("progresso linhas=%d elapsed=%.0fs", total_rows, time.monotonic() - t0)
 
-    if pool is not None:
-        pool.shutdown(wait=True)
     uploader.flush()
     log.info("concluido linhas=%d commits=%d em %.0fs",
              total_rows, uploader.commits, time.monotonic() - t0)

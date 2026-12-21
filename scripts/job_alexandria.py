@@ -23,66 +23,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import json
 import logging
 import re
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
-
-def _available_cpus():
-    """vCPU reais do container (cota do cgroup), nao os cores do host.
-
-    os.cpu_count() devolve os cores do HOST (64), nao a cota do Job (8 no
-    cpu-upgrade): dimensionar o pool por ele cria 63 workers disputando 8
-    cores e o resultado fica mais lento que serial.
-    """
-    p = Path("/sys/fs/cgroup/cpu.max")
-    if p.exists():
-        try:
-            quota, period = p.read_text().split()
-            if quota != "max":
-                return max(1, int(int(quota) / int(period)))
-        except Exception:
-            pass
-    q = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
-    pr = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
-    if q.exists() and pr.exists():
-        try:
-            quota = int(q.read_text().strip())
-            period = int(pr.read_text().strip())
-            if quota > 0 and period > 0:
-                return max(1, int(quota / period))
-        except Exception:
-            pass
-    return max(1, os.cpu_count() or 1)
-
-
-def _worker_count(requested=0, reserve=1):
-    """Workers do pool: cota real menos os cores reservados ao processo pai.
-
-    O pai faz o trabalho serial (download, gzip, json.loads, pandas, upload),
-    entao reservar 1 core evita que ele espere escalonamento.
-    """
-    total = _available_cpus()
-    if requested and requested > 0:
-        return max(1, min(requested, total))
-    return max(1, total - reserve)
-
-
-
 import pandas as pd
 
 REPO = "Lumazini-Code/delta-supercon"
 SOURCE = "alexandria"
 VERSION = "sAlex-30shards"
 CHUNK_ROWS = 20000
-# Lote de linhas enviado a um worker: limita a memoria do Job.
-BATCH_ROWS = 2000
 
 PROPERTIES = [
     "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
@@ -267,40 +221,9 @@ class BatchUploader:
         self.pending = []
 
 
-def _convert_rows(batch):
-    """Worker: converte um lote de linhas (formula, structure JSON) em canonicas.
-
-    Roda em processo separado. Recebe listas simples (nao o DataFrame inteiro)
-    para o pickling ficar barato; devolve lista de dicts.
-    """
-    from pymatgen.core import Structure
-
-    rows = []
-    fail = 0
-    for formula, structure, hull, gap, energy, mag in batch:
-        red = reduce_formula(formula)
-        if not red:
-            continue
-        cif = ""
-        try:
-            st = Structure.from_dict(json.loads(structure))
-            cif = st.to(fmt="cif")
-        except Exception:
-            cif = ""
-            fail += 1
-        rows.append({
-            "formula_reduced": red,
-            "structure_cif": cif,
-            "e_above_hull": hull,
-            "band_gap": gap,
-            "formation_energy": energy,
-            "magmom": mag,
-        })
-    return rows, fail
-
-
-def process_shard(i, repo, uploader, pool=None, workers=1):
+def process_shard(i, repo, uploader):
     from huggingface_hub import hf_hub_download
+    from pymatgen.core import Structure
 
     fn = "data/train-" + format(i, "05d") + "-of-00030.parquet"
     log.info("shard %d baixando %s", i, fn)
@@ -309,29 +232,28 @@ def process_shard(i, repo, uploader, pool=None, workers=1):
     Path(p).unlink(missing_ok=True)
     log.info("shard %d linhas=%d", i, len(df))
 
+    rows = []
+    fail = 0
     t0 = time.monotonic()
-    cols = ["formula", "structure", "e_above_hull", "band_gap", "energy", "total_mag"]
-    tuples = list(df[cols].itertuples(index=False, name=None))
-
-    if pool is not None and workers > 1 and len(tuples) >= workers * 50:
-        # Lotes de BATCH_ROWS processados em ondas de N lotes (N = workers):
-        # limita a memoria (cada worker recebe so BATCH_ROWS linhas) e mantem
-        # todos os workers ocupados ao mesmo tempo.
-        rows = []
-        fail = 0
-        # Lote adaptativo: BATCH_ROWS e teto de memoria, mas se o shard for
-        # pequeno o teto gera menos lotes que workers e a maioria fica ociosa.
-        batch_size = max(200, min(BATCH_ROWS, -(-len(tuples) // workers)))
-        batches = [tuples[i:i + batch_size] for i in range(0, len(tuples), batch_size)]
-        for w0 in range(0, len(batches), workers):
-            wave = batches[w0:w0 + workers]
-            for part_rows, part_fail in pool.map(_convert_rows, wave):
-                rows.extend(part_rows)
-                fail += part_fail
-            del wave
-    else:
-        rows, fail = _convert_rows(tuples)
-
+    for _, r in df.iterrows():
+        red = reduce_formula(r["formula"])
+        if not red:
+            continue
+        cif = ""
+        try:
+            st = Structure.from_dict(json.loads(r["structure"]))
+            cif = st.to(fmt="cif")
+        except Exception:
+            cif = ""
+            fail += 1
+        rows.append({
+            "formula_reduced": red,
+            "structure_cif": cif,
+            "e_above_hull": r["e_above_hull"],
+            "band_gap": r["band_gap"],
+            "formation_energy": r["energy"],
+            "magmom": r["total_mag"],
+        })
     log.info("shard %d convertido rows=%d fail=%d em %.0fs",
              i, len(rows), fail, time.monotonic() - t0)
 
@@ -355,8 +277,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--shards", default="all", help="all, 0-4 ou 0,3,7")
     ap.add_argument("--repo", default=REPO)
-    ap.add_argument("--workers", type=int, default=0,
-                    help="processos de parse; 0 = vCPU-1 (deixa 1 core para o pai)")
     args = ap.parse_args()
 
     t0 = time.monotonic()
@@ -370,26 +290,13 @@ def main():
 
     log.info("inicio alexandria shards=%s (%d)", args.shards, len(chosen))
     uploader = BatchUploader(args.repo, "parts/alexandria")
-
-    # os.cpu_count() devolve os cores do HOST (64), nao a cota do container
-    # (8 no cpu-upgrade): dimensionar por ele cria 63 workers disputando 8
-    # cores. cpu_quota le a cota real do cgroup e reserva 1 core para o pai.
-    workers = _worker_count(args.workers)
-    pool = None
-    if workers > 1:
-        pool = ProcessPoolExecutor(max_workers=workers)
-        log.info("paralelizando com %d workers (cota=%d vCPU, host=%d)",
-                 workers, _available_cpus(), os.cpu_count() or 0)
-
     total = 0
     for i in chosen:
         try:
-            total += process_shard(i, args.repo, uploader, pool=pool, workers=workers)
+            total += process_shard(i, args.repo, uploader)
         except Exception as e:
             log.error("shard %d falhou: %s", i, str(e)[:200])
         log.info("progresso linhas=%d elapsed=%.0fs", total, time.monotonic() - t0)
-    if pool is not None:
-        pool.shutdown(wait=True)
     uploader.flush()
     log.info("concluido linhas=%d commits=%d em %.0fs",
              total, uploader.commits, time.monotonic() - t0)
