@@ -330,6 +330,148 @@ lentidão (heartbeat com `parado` baixo) de travamento (`parado` alto).
 preenchidos. Famílias: 5.044 óxidos, 1.905 other, 578 heavy_fermion, 542
 cuprates, 64 ferrites, 52 Chevrel.
 
+### O gargalo do AFLOW e a rede, nao a CPU (medido 2026-12-21)
+
+Medi o mesmo benchmark (600 CIFs, `nspecies=4`) em dois flavors, com a cota
+real do cgroup lida de `/sys/fs/cgroup/cpu.max`:
+
+| flavor | cgroup | `os.cpu_count()` | workers | s/entrada |
+|---|---|---|---|---|
+| cpu-basic | **2 vCPU** | 16 | 8 | 0,0666 |
+| cpu-basic | 2 vCPU | 16 | 16 | 0,1337 |
+| cpu-upgrade | **8 vCPU** | 64 | 8 | 0,0640 |
+
+**Quadruplicar a CPU nao muda nada**: 0,0666 contra 0,0640 s/entrada, 4% de
+diferenca. O download do CIF e limitado pela rede e pelo servidor do AFLOW,
+nao pelo processamento. `cpu-upgrade` custa 3x mais e entrega o mesmo.
+
+**Mais threads que vCPU piora.** No `cpu-basic` (2 vCPU), 16 threads ficam 2x
+mais lentas que 8: as threads competem pelo GIL e pelo escalonador sem ganhar
+paralelismo de I/O. A regra e `workers ~= 4 x vCPUs`, nao um numero fixo.
+
+**`os.cpu_count()` mente dentro do Job.** Devolve os cores do host (16 no
+`cpu-basic`, 64 no `cpu-upgrade`), nao a cota do flavor. Dimensionar por ele
+cria threads demais. Ler sempre `/sys/fs/cgroup/cpu.max`.
+
+**O `cpu-upgrade` travou em `workers=8`** e ficou 5+ min sem log, enquanto o
+`cpu-basic` completou os mesmos 8 workers em 39,9 s. Nao investiguei a causa
+(pode ser o proprio servidor do AFLOW limitando por IP, ja que os dois Jobs
+tinham IPs distintos: 54.197.154.154 e 3.221.102.88).
+
+### Consequencia para o plano
+
+O `nspecies=3` (~3 milhoes de entradas) a 0,064 s/entrada sao **~53 h** de
+download, independente do flavor. Nao ha ganho em pagar `cpu-upgrade`.
+
+O caminho para acelerar e **paralelizar entre Jobs**, nao dentro do Job: cada
+Job tem IP de saida proprio (medido), entao o limite por IP do servidor do
+AFLOW e por Job. Com 4 Jobs simultaneos em `cpu-basic`, o `nspecies=3` cai
+para ~13 h ao custo de 4 x US$ 0,01/h.
+
+Risco a medir antes de escalar: se o limite for por conta/repositorio e nao
+por IP, os Jobs paralelos vao degradar juntos. O teste e rodar 2 Jobs com
+`--shard 0/2` e `--shard 1/2` e comparar o s/entrada com o de um Job so.
+
+### Correcao: o gargalo NAO e a rede — e o servidor do AFLOW saturado (2026-12-21)
+
+A medicao anterior (0,064 s/entrada em ambos os flavors) comparou dois Jobs
+rodando ao mesmo tempo, os dois batendo no mesmo servidor. O numero estava
+contaminado pela contencao, nao medindo o limite de cada flavor.
+
+Medicao limpa, com amostra virgem (sem cache de CDN) e um Job por vez:
+
+| condicao | workers | s/entrada |
+|---|---|---|
+| amostra fria | 8 | **0,1864** |
+| amostra quente (mesmas URLs) | 16 | 0,0102 |
+| amostra quente (mesmas URLs) | 24 | 0,0069 |
+
+**O CDN do aflowlib cacheia por URL.** Repetir a mesma amostra da 18x de
+ganho aparente (0,1864 -> 0,0102). Qualquer benchmark que reuse URLs mede o
+cache, nao o servidor. Sempre usar faixa virgem do conjunto.
+
+**O servidor satura e nao recupera.** No Job de producao (`aflow-ns1-resume`),
+o heartbeat mostra a taxa despencando e travando:
+
+```
+20:38  cif 702/2000 ok=528 pendentes=1298
+20:40  cif 734/2000 ok=528 pendentes=1266   +32 em 120s
+20:42  cif 766/2000 ok=528 pendentes=1234   +32 em 120s
+20:44  cif 798/2000 ok=528 pendentes=1202   +32 em 120s
+```
+
+32 CIFs a cada 120 s = **3,75 s/entrada**, contra 0,1864 medido limpo. O `ok`
+congelou em 528: os downloads passam a falhar e o `_fetch_cif` engole a excecao
+devolvendo `""`. O Job continua vivo, logando heartbeat, sem avancar — foi
+exatamente o "travou 20 min sem printar nada" observado.
+
+**Nao ha download em massa.** `AFLOWDATA/LIB2_RAW.tar.gz` e
+`LIB2_RAW.tar` respondem 200 mas com `Content-Type: text/html` e 98 KB: sao
+paginas de listagem, nao arquivos. O CIF so existe por entrada.
+
+### O que fazer
+
+1. **Nao paralelizar entre Jobs.** Os Jobs tem IPs distintos (medido:
+   54.197.154.154, 3.221.102.88, 54.175.197.129, 13.216.70.222), mas o limite
+   e do servidor, nao do IP: mais Jobs saturam mais rapido.
+2. **Backoff agressivo e falha visivel.** `_fetch_cif` deve contar falhas e
+   abortar a janela quando a taxa cair abaixo de um piso, em vez de gravar
+   linhas sem CIF silenciosamente.
+3. **Aceitar o ritmo.** A ~0,19 s/entrada limpo, o `nspecies=3` (~3 milhoes)
+   sao ~158 h. O gargalo e externo e nao ha flavor nem paralelismo que resolva.
+4. **Reaproveitar o cache.** Como o CDN cacheia por URL, reprocessar uma faixa
+   ja visitada e barato. Util para retomar janelas que falharam.
+
+### Alternativa ao download de CIF: o AFLUX entrega as posicoes atomicas (2026-12-21)
+
+O gargalo do AFLOW era baixar um CIF por entrada (1 requisicao por estrutura).
+O AFLUX aceita campos que **nao estavam sendo pedidos** e que dispensam o CIF:
+
+| campo | conteudo |
+|---|---|
+| `geometry` | a, b, c, alpha, beta, gamma (parametros de rede) |
+| `species` | elementos unicos da celula |
+| `positions_fractional` | lista de coordenadas fracionarias, uma por atomo |
+| `positions_cartesian` | idem, em Angstrom |
+| `natoms` | numero de atomos |
+
+Com esses cinco campos da para reconstruir a estrutura inteira com pymatgen:
+
+```python
+lat = Lattice.from_parameters(*geometry)
+st = Structure(lat, species_expandido_por_composicao, positions_fractional)
+cif = st.to(fmt="cif")
+```
+
+Validado: `Al2Li2O12Si4` reconstruido como `LiAl(SiO3)2`, grupo espacial C2/c
+(15), 20 atomos — identico ao CIF servido pelo aflowlib.
+
+**Ganho medido**: uma requisicao traz **64 estruturas completas** (73 KB) em vez
+de 1 CIF. Medido em 10 paginas do `nspecies=4`: 640 entradas em 37,4 s =
+**0,0585 s/entrada**, contra 0,1864 s/entrada do CIF frio. Sao **3,2x** mais
+rapido e 64x menos requisicoes — o que importa porque o limite do servidor e
+por requisicao, nao por byte.
+
+`coordinates` (sem sufixo) devolve `DB Fail!null`; os nomes validos sao
+`positions_fractional` e `positions_cartesian`.
+
+### Mirrors: nao existem
+
+`aflowlib.duke.edu`, `aflowlib.org` e `aflow.org` resolvem todos para
+**152.3.67.67** — mesmo servidor, mesmo limite. Servem o mesmo CIF e a mesma
+API, entao trocar de hostname nao contorna a saturacao.
+
+### O que continua sem alternativa
+
+- **Sem bulk download.** `AFLOWDATA/LIB2_RAW.tar.gz` responde 200 mas e uma
+  pagina HTML de 98 KB, nao um arquivo.
+- **Sem filtro por elemento.** `element(Si)` devolve `DB Fail!null`; nao da
+  para fatiar o `nspecies=3` em consultas menores.
+- **`$paging(0,1)` estoura no `nspecies=3`** (HTTP 500); so a paginacao de 64
+  funciona, o que faz do `positions_fractional` o unico caminho viavel: 3
+  milhoes de entradas / 64 por pagina = ~47 mil requisicoes, contra 3 milhoes
+  de CIFs.
+
 ## 3.8.2 Método de paralelização (para fontes de payload pequeno)
 
 O gargalo dos Jobs não é rede nem disco: é o parse por material

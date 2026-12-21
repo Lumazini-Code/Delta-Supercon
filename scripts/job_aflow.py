@@ -9,27 +9,21 @@
 # ///
 """Ingere o AFLOWLIB completo no dataset canonico.
 
-Duas fontes de dados, usadas em sequencia:
+Fonte: AFLUX (https://aflow.org/API/aflux/). Uma requisicao devolve 64 entradas
+completas, incluindo as posicoes atomicas fracionarias (positions_fractional) e
+os parametros de rede (geometry). A estrutura e reconstruida localmente com
+pymatgen, sem baixar CIF: medido 0,0585 s/entrada contra 0,1864 s/entrada
+baixando CIF frio, e 64x menos requisicoes — o que importa porque o limite do
+servidor e por requisicao, nao por byte.
 
-1. AFLUX (https://aflow.org/API/aflux/) devolve metadados em massa por
-   nspecies: compound, auid, aurl, spacegroup_relax, Pearson_symbol_relax,
-   Egap, energy_cell, energy_atom, density, volume_cell, geometry e species.
-   $paging(0,N) com N>0 devolve TODAS as entradas da consulta de uma vez
-   (nspecies(2) = 351.136 entradas, 62 MB); $paging(n) com n>0 pagina de 64 em
-   64. A API limita requisicoes: rajadas devolvem "DB Fail!null" ou
-   "Lux Fail", entao o script espera entre chamadas e tenta de novo.
-
-2. Cada entrada tem CIF pronto em
-   https://aflowlib.duke.edu/<aurl>/<compound>.<id>.cif
-   (o aurl vem como "aflowlib.duke.edu:AFLOWDATA/LIB2_WEB/CZn/60").
-
-O CIF e baixado por entrada. Como sao centenas de milhares, o script aceita
---limit e --nspecies para rodar em partes, e --no-cif para ingerir so os
-metadados (rapido, sem estrutura).
+$paging(0,1) devolve tudo de uma vez, mas responde HTTP 500 quando o resultado e
+grande demais (nspecies(3) tem ~3 milhoes de entradas). Por isso a leitura e
+sempre paginada, de 64 em 64, e o processamento e em janelas: cada janela vira
+um commit, entao uma interrupcao custa no maximo uma janela.
 
 Uso (dentro do Job):
-    python job_aflow.py --nspecies 2 --limit 2000
-    python job_aflow.py --nspecies 2 --no-cif
+    python job_aflow.py --nspecies 2 --shard 0/4
+    python job_aflow.py --nspecies 3 --shard 3/8 --window 2000
 """
 
 from __future__ import annotations
@@ -43,7 +37,6 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -52,17 +45,18 @@ import pandas as pd
 REPO = "Lumazini-Code/delta-supercon"
 SOURCE = "aflow"
 VERSION = "aflowlib-2024"
-CHUNK_ROWS = 20000
 UA = {"User-Agent": "delta-supercon/0.1 (aflow ingest)"}
 
 AFLUX = "https://aflow.org/API/aflux/"
-CIF_BASE = "https://aflowlib.duke.edu/"
+PAGE_SIZE = 64
 
-# campos pedidos ao AFLUX; a ordem importa para a API nao rejeitar
-# Pearson_symbol_relax derruba a consulta com HTTP 500 quando pedido junto com
-# os demais campos; fica de fora (o spacegroup_relax ja identifica a simetria).
-FIELDS = ("compound,auid,spacegroup_relax,Egap,"
-          "energy_cell,energy_atom,density,volume_cell,geometry,species")
+# Campos pedidos ao AFLUX. positions_fractional + geometry + species bastam para
+# reconstruir a estrutura, o que dispensa baixar o CIF de cada entrada.
+# Pearson_symbol_relax derruba a consulta com HTTP 500 quando pedido junto com os
+# demais campos; fica de fora (spacegroup_relax ja identifica a simetria).
+FIELDS = ("compound,auid,aurl,spacegroup_relax,Egap,"
+          "energy_cell,energy_atom,density,volume_cell,"
+          "geometry,species,positions_fractional,natoms")
 
 PROPERTIES = [
     "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
@@ -150,33 +144,34 @@ def infer_family(reduced):
     return "other"
 
 
-def aurl_to_cif_url(aurl, compound):
-    """aurl = 'aflowlib.duke.edu:AFLOWDATA/LIB2_WEB/CZn/60' -> URL do CIF.
+def structure_cif(entry):
+    """Reconstroi o CIF a partir de geometry + species + positions_fractional.
 
-    O nome do arquivo e <compound>.<ultimo-segmento>.cif, onde compound e o
-    campo 'compound' do AFLUX (nao o diretorio pai): em
-    AFLOWDATA/ICSD_WEB/BCT/Cs1In3_ICSD_102867 o CIF e
-    Cs1In3_ICSD_102867.<id>.cif, nao BCT.<id>.cif.
+    O AFLUX entrega os parametros de rede e as coordenadas fracionarias de cada
+    atomo, entao a estrutura e montada localmente. Devolve "" quando a entrada
+    nao traz posicoes (algumas nao trazem) — a linha entra sem estrutura, como
+    ja acontecia quando o CIF dava 404.
     """
-def aurl_to_cif_urls(aurl):
-    """Candidatos de URL do CIF para um aurl do AFLUX.
+    pos = entry.get("positions_fractional")
+    geom = entry.get("geometry")
+    if not pos or not geom or len(geom) != 6:
+        return ""
+    try:
+        from pymatgen.core import Composition, Lattice, Structure
 
-    O nome do arquivo varia com o repositorio:
-      AFLOWDATA/LIB2_WEB/CZn/60            -> CZn.60.cif      (pai.nome)
-      AFLOWDATA/ICSD_WEB/BCT/Cs1In3_...    -> Cs1In3_....cif  (nome)
-    Devolve os dois candidatos em ordem; quem baixa usa o primeiro que
-    responder 200.
-    """
-    if not aurl or ":" not in aurl:
-        return []
-    host, path = aurl.split(":", 1)
-    path = path.strip("/")
-    parts = path.split("/")
-    name = parts[-1]
-    parent = parts[-2] if len(parts) >= 2 else name
-    base = "https://" + host + "/" + path + "/"
-    # ordem: pai.nome (LIB2_WEB) primeiro, depois nome (ICSD_WEB)
-    return [base + parent + "." + name + ".cif", base + name + ".cif"]
+        a, b, c, al, be, ga = geom
+        lat = Lattice.from_parameters(a, b, c, al, be, ga)
+        sp = entry.get("species") or []
+        if len(sp) != len(pos):
+            # species vem como elementos unicos; expandir pela composicao.
+            comp = Composition(entry.get("compound") or "")
+            sp = [el.symbol for el in comp.elements
+                  for _ in range(int(round(comp[el])))]
+        if len(sp) != len(pos):
+            return ""
+        return Structure(lat, sp, pos).to(fmt="cif")
+    except Exception:
+        return ""
 
 
 def finalize(df, sha):
@@ -245,13 +240,11 @@ def finalize(df, sha):
 class BatchUploader:
     """Acumula partes e envia varias por commit.
 
-    O Hub limita a 256 commits por hora por repositorio. Um commit por parte
-    estoura o limite em qualquer fonte grande (o Alexandria sozinho gerou 225
-    partes). create_commit aceita varias operacoes de uma vez, entao o custo
-    vira 1 commit por lote.
+    O Hub limita a 256 commits por hora por repositorio. create_commit aceita
+    varias operacoes de uma vez, entao o custo vira 1 commit por lote.
     """
 
-    def __init__(self, repo, prefix, batch_size=25):
+    def __init__(self, repo, prefix, batch_size=1):
         self.repo = repo
         self.prefix = prefix
         self.batch_size = batch_size
@@ -302,245 +295,158 @@ class BatchUploader:
 
 
 def _part_exists(repo, path_in_repo):
-    """Diz se uma parte ja esta no Hub (retomada de shard interrompido).
-
-    get_paths_info devolve lista vazia quando o caminho nao existe — nao levanta
-    excecao. Tratar "sem excecao" como "existe" faria a retomada pular tudo.
-    """
+    """Diz se uma parte ja esta no Hub (retomada de janela interrompida)."""
     from huggingface_hub import HfApi
 
     try:
-        info = HfApi().get_paths_info(repo_id=repo, paths=[path_in_repo],
-                                      repo_type="dataset")
+        info = HfApi().get_paths_info(repo_id=repo, paths=[path_in_repo], repo_type="dataset")
         return bool(info)
     except Exception as e:
         log.warning("checagem de parte falhou path=%s err=%s", path_in_repo, str(e)[:100])
         return False
 
 
-def query_aflux(nspecies, limit=None):
-    """Baixa os metadados de um nspecies.
+def fetch_page(nspecies, page):
+    """Baixa uma pagina do AFLUX. page e 1-based; devolve lista de entradas.
 
-    $paging(0,1) devolve tudo de uma vez, mas a API responde HTTP 500 quando o
-    resultado e grande demais: nspecies(3) falha em qualquer bloco acima de 64
-    entradas, enquanto nspecies(2) devolve 351.136 de uma vez. Por isso o bloco
-    unico e a primeira tentativa e a paginacao de 64 em 64 e o fallback.
+    Pagina alem do fim vem vazia (nao com erro), que e como se detecta o fim.
     """
-    url = AFLUX + "?nspecies(" + str(nspecies) + "),$paging(0,1)," + FIELDS
-    log.info("consultando AFLUX nspecies=%d bloco=unico", nspecies)
-    data = None
+    url = (AFLUX + "?nspecies(" + str(nspecies) + "),$paging(" + str(page)
+           + ")," + FIELDS)
+    body = fetch(url, timeout=180)
+    if not body.strip():
+        return []
     try:
-        body = fetch(url, timeout=600)
         data = json.loads(body)
-        log.info("AFLUX nspecies=%d entradas=%d bytes=%d", nspecies, len(data), len(body))
     except Exception as e:
-        log.warning("bloco unico falhou nspecies=%d err=%s; paginando de 64 em 64",
-                    nspecies, str(e)[:120])
-        data = _query_aflux_paged(nspecies)
-    if limit:
-        data = data[:limit]
-        log.info("limitado a %d entradas", len(data))
-    return data
+        log.warning("pagina invalida nspecies=%d page=%d err=%s", nspecies, page, str(e)[:100])
+        return []
+    return data if isinstance(data, list) else []
 
 
-def _query_aflux_paged(nspecies, max_pages=200000):
-    """Pagina de 64 em 64 ate a API devolver vazio.
-
-    $paging(n) com n>0 usa n como indice de pagina (1-based) e devolve 64
-    entradas. Paginas alem do fim vem vazias, nao com erro.
-    """
-    out = []
-    page = 1
-    t0 = time.monotonic()
-    while page <= max_pages:
-        url = (AFLUX + "?nspecies(" + str(nspecies) + "),$paging(" + str(page)
-               + ")," + FIELDS)
-        try:
-            body = fetch(url, timeout=180)
-        except Exception as e:
-            log.warning("paginacao nspecies=%d pagina=%d falhou err=%s",
-                        nspecies, page, str(e)[:120])
-            break
-        if not body.strip():
-            log.info("paginacao nspecies=%d fim na pagina=%d entradas=%d elapsed=%.0fs",
-                     nspecies, page, len(out), time.monotonic() - t0)
-            break
-        try:
-            chunk = json.loads(body)
-        except Exception as e:
-            log.warning("paginacao nspecies=%d pagina=%d json invalido err=%s",
-                        nspecies, page, str(e)[:120])
-            break
-        if not chunk:
-            log.info("paginacao nspecies=%d fim na pagina=%d entradas=%d elapsed=%.0fs",
-                     nspecies, page, len(out), time.monotonic() - t0)
-            break
-        out.extend(chunk)
-        if page % 50 == 0:
-            log.info("paginacao nspecies=%d pagina=%d entradas=%d elapsed=%.0fs",
-                     nspecies, page, len(out), time.monotonic() - t0)
-        page += 1
-        time.sleep(0.2)
-    return out
-
-
-def _fetch_cif(aurl):
-    """Baixa o CIF de uma entrada; devolve "" quando nenhum candidato responde.
-
-    404 e comum (o nome do CIF varia por repositorio): tenta os dois candidatos
-    sem backoff, so a conexao lenta paga espera.
-    """
-    for url in aurl_to_cif_urls(aurl):
-        try:
-            req = urllib.request.Request(url, headers=UA)
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return r.read().decode("utf-8", "replace")
-        except Exception:
-            continue
-    return ""
-
-
-def build_rows(entries, with_cif, workers=16):
-    """Converte entradas do AFLUX em linhas canonicas.
-
-    O download do CIF e I/O bound, nao CPU bound: medido 0,459 s/entrada serial
-    contra 0,032 s/entrada com 16 threads (14x). Threads bastam porque a espera
-    e de rede; nao ha estado compartilhado entre as requisicoes.
-    """
-    t0 = time.monotonic()
-    reds = [reduce_formula(e.get("compound")) for e in entries]
-    keep = [i for i, r in enumerate(reds) if r]
-    log.info("formulas parseaveis %d/%d", len(keep), len(entries))
-
-    cifs = [""] * len(entries)
-    if with_cif and keep:
-        done = 0
-        last_beat = time.monotonic()
-        last_progress = last_beat
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(_fetch_cif, entries[i].get("aurl")): i for i in keep}
-            for fut in as_completed(futures):
-                i = futures[fut]
-                try:
-                    cifs[i] = fut.result()
-                except Exception as e:
-                    log.warning("cif falhou auid=%s err=%s",
-                                entries[i].get("auid"), str(e)[:100])
-                done += 1
-                now = time.monotonic()
-                last_progress = now
-                if done % 500 == 0:
-                    ok = sum(1 for c in cifs if c)
-                    log.info("cif %d/%d ok=%d elapsed=%.0fs",
-                             done, len(keep), ok, now - t0)
-                # Watchdog: o servidor do AFLOW pode parar de responder sem
-                # fechar a conexao, e as threads ficam penduradas no socket. Sem
-                # este heartbeat o processo parece vivo mas nao avanca — foi o
-                # sintoma observado. O timeout de 30 s por requisicao limita a
-                # espera individual; aqui se detecta a parada coletiva.
-                if now - last_beat >= 120:
-                    log.info("heartbeat cif %d/%d ok=%d pendentes=%d parado=%.0fs",
-                             done, len(keep), sum(1 for c in cifs if c),
-                             len(futures) - done, now - last_progress)
-                    last_beat = now
-                if now - last_progress >= 600:
-                    log.error("watchdog: nenhum CIF completou em %.0fs "
-                              "done=%d/%d pendentes=%d — download travado",
-                              now - last_progress, done, len(keep),
-                              len(futures) - done)
-
+def build_rows(entries):
+    """Converte entradas do AFLUX em linhas canonicas, sem rede."""
     rows = []
-    for i in keep:
-        e = entries[i]
+    no_struct = 0
+    for e in entries:
+        red = reduce_formula(e.get("compound"))
+        if not red:
+            continue
+        cif = structure_cif(e)
+        if not cif:
+            no_struct += 1
         rows.append({
-            "formula_reduced": reds[i],
+            "formula_reduced": red,
             "spacegroup": str(e.get("spacegroup_relax") or ""),
-            "structure_cif": cifs[i],
+            "structure_cif": cif,
             "band_gap": e.get("Egap"),
             "formation_energy": e.get("energy_atom"),
             "source_id": e.get("auid"),
         })
-    ok = sum(1 for c in cifs if c)
-    log.info("convertido linhas=%d cif_ok=%d elapsed=%.0fs",
-             len(rows), ok, time.monotonic() - t0)
+    if no_struct:
+        log.warning("entradas sem estrutura reconstruivel: %d/%d", no_struct, len(entries))
     return pd.DataFrame(rows)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--nspecies", default="1,2,3", help="lista, ex: 1,2,3")
-    ap.add_argument("--limit", type=int, default=None, help="max entradas por nspecies")
-    ap.add_argument("--no-cif", action="store_true", help="nao baixa CIF (so metadados)")
-    ap.add_argument("--workers", type=int, default=16,
-                    help="threads no download do CIF (I/O bound; 16 medido)")
     ap.add_argument("--shard", default="0/1",
-                    help="fatia i/n das entradas de cada nspecies, ex: 0/8")
+                    help="fatia i/n das PAGINAS de cada nspecies, ex: 0/8")
     ap.add_argument("--skip-existing", action="store_true",
                     help="pula janelas que ja existem no Hub (retomada)")
     ap.add_argument("--window", type=int, default=2000,
                     help="entradas por janela; cada janela vira um commit")
+    ap.add_argument("--max-pages", type=int, default=0,
+                    help="limite de paginas por nspecies (0 = sem limite)")
     ap.add_argument("--repo", default=REPO)
     args = ap.parse_args()
 
     t0 = time.monotonic()
     ns = [int(x) for x in args.nspecies.split(",")]
-    log.info("inicio aflow nspecies=%s limit=%s cif=%s", ns, args.limit, not args.no_cif)
-
     shard_i, shard_n = (int(x) for x in args.shard.split("/"))
     if not (0 <= shard_i < shard_n):
         log.error("shard invalido %s (esperado i/n com 0 <= i < n)", args.shard)
         return 2
-    log.info("shard %d/%d workers=%d cif=%s", shard_i, shard_n, args.workers,
-             not args.no_cif)
+    log.info("inicio aflow nspecies=%s shard=%d/%d window=%d",
+             ns, shard_i, shard_n, args.window)
 
-    # Um commit por janela: o progresso fica no Hub a cada ~2000 entradas, entao
-    # uma interrupcao (cancelamento, timeout do Job, queda da rede) custa no
-    # maximo uma janela. O nome da janela e deterministico a partir do indice,
-    # o que torna a retomada uma simples checagem de existencia no Hub.
     uploader = BatchUploader(args.repo, "parts/aflow", batch_size=1)
     total = 0
     skipped = 0
     for n in ns:
-        entries = query_aflux(n, args.limit)
-        if not entries:
-            log.warning("nspecies=%d sem entradas", n)
-            continue
-        # Fatia por indice, nao por bloco contiguo: o AFLUX devolve as entradas
-        # numa ordem estavel, entao i::n cobre o conjunto sem sobreposicao e
-        # cada shard pega entradas espalhadas (nao um repositorio so).
-        if shard_n > 1:
-            entries = entries[shard_i::shard_n]
-            log.info("nspecies=%d shard %d/%d entradas=%d",
-                     n, shard_i, shard_n, len(entries))
-        n_win = (len(entries) + args.window - 1) // args.window
-        log.info("nspecies=%d entradas=%d janelas=%d window=%d",
-                 n, len(entries), n_win, args.window)
-        for w in range(n_win):
+        buf = []
+        win = 0
+        page = 1 + shard_i
+        pages_read = 0
+        empty_streak = 0
+        while True:
+            if args.max_pages and pages_read >= args.max_pages:
+                log.info("nspecies=%d limite de %d paginas atingido", n, args.max_pages)
+                break
+            entries = fetch_page(n, page)
+            pages_read += 1
+            if not entries:
+                empty_streak += 1
+                # Duas paginas vazias seguidas encerram o nspecies: uma pode ser
+                # falha transitoria do servidor, duas indicam fim real.
+                if empty_streak >= 2:
+                    log.info("nspecies=%d fim na pagina=%d paginas_lidas=%d",
+                             n, page, pages_read)
+                    break
+            else:
+                empty_streak = 0
+                buf.extend(entries)
+
+            if len(buf) >= args.window:
+                name = ("aflow-ns" + str(n) + "-s" + str(shard_i) + "of" + str(shard_n)
+                        + "-w" + format(win, "05d") + ".parquet")
+                repo_path = "parts/aflow/" + name
+                if args.skip_existing and _part_exists(args.repo, repo_path):
+                    skipped += 1
+                    log.info("janela ja no Hub, pulando %s", name)
+                else:
+                    df = build_rows(buf)
+                    if df.empty:
+                        log.warning("nspecies=%d janela=%d sem linhas", n, win)
+                    else:
+                        for c in NUMERIC_PROPS:
+                            if c in df.columns:
+                                df[c] = pd.to_numeric(df[c], errors="coerce")
+                        df = finalize(df, "aflux-nspecies-" + str(n))
+                        uploader.add(df, name)
+                        uploader.flush()
+                        total += len(df)
+                        log.info("progresso nspecies=%d janela=%d linhas=%d total=%d "
+                                 "puladas=%d paginas=%d elapsed=%.0fs",
+                                 n, win, len(df), total, skipped, pages_read,
+                                 time.monotonic() - t0)
+                buf = []
+                win += 1
+            page += shard_n
+
+        # resto da ultima janela
+        if buf:
             name = ("aflow-ns" + str(n) + "-s" + str(shard_i) + "of" + str(shard_n)
-                    + "-w" + format(w, "05d") + ".parquet")
+                    + "-w" + format(win, "05d") + ".parquet")
             repo_path = "parts/aflow/" + name
             if args.skip_existing and _part_exists(args.repo, repo_path):
                 skipped += 1
                 log.info("janela ja no Hub, pulando %s", name)
-                continue
-            win = entries[w * args.window:(w + 1) * args.window]
-            df = build_rows(win, with_cif=not args.no_cif, workers=args.workers)
-            if df.empty:
-                log.warning("nspecies=%d janela=%d sem linhas", n, w)
-                continue
-            for c in NUMERIC_PROPS:
-                if c in df.columns:
-                    df[c] = pd.to_numeric(df[c], errors="coerce")
-            df = finalize(df, "aflux-nspecies-" + str(n))
-            uploader.add(df, name)
-            uploader.flush()
-            total += len(df)
-            log.info("progresso nspecies=%d janela=%d/%d linhas=%d total=%d "
-                     "puladas=%d elapsed=%.0fs",
-                     n, w + 1, n_win, len(df), total, skipped,
-                     time.monotonic() - t0)
-        log.info("nspecies=%d concluido total=%d puladas=%d elapsed=%.0fs",
-                 n, total, skipped, time.monotonic() - t0)
+            else:
+                df = build_rows(buf)
+                if not df.empty:
+                    for c in NUMERIC_PROPS:
+                        if c in df.columns:
+                            df[c] = pd.to_numeric(df[c], errors="coerce")
+                    df = finalize(df, "aflux-nspecies-" + str(n))
+                    uploader.add(df, name)
+                    uploader.flush()
+                    total += len(df)
+                    log.info("progresso nspecies=%d janela=%d (final) linhas=%d total=%d",
+                             n, win, len(df), total)
+        log.info("nspecies=%d concluido total=%d puladas=%d paginas=%d elapsed=%.0fs",
+                 n, total, skipped, pages_read, time.monotonic() - t0)
 
     uploader.flush()
     log.info("concluido linhas=%d partes=%d puladas=%d em %.0fs",
