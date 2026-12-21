@@ -235,7 +235,69 @@ folgado na memória. Ali o ganho medido foi 4,7×.
 4. **`pool.shutdown(wait=True)` antes do `flush()`** do upload, para não
    derrubar worker no meio de um commit.
 
-## 3.8.1 Método de paralelização (para fontes de payload pequeno)
+## 3.8.1 AFLOW: I/O bound, threads obrigatórias
+
+O AFLOW é o caso oposto do MP dump: o payload por registro é minúsculo (CIF de
+~1,1 KB) e o custo está na **rede**, não na memória. Medido com 600 entradas:
+
+| workers | tempo/entrada | resultado |
+|---|---|---|
+| 1 | 0,459 s | ok |
+| 4 | 0,115 s | ok |
+| 8 | 0,147 s | ok |
+| **16** | **0,032–0,061 s** | **ótimo** |
+| 32 | 0,161 s | degrada |
+| 64 | 0,232 s | degrada |
+
+**16 threads é o teto.** Acima disso o servidor do AFLOW limita por IP e o
+throughput cai — 32 e 64 são piores que 16. Não adianta subir `--workers`.
+
+Threads bastam (não `ProcessPoolExecutor`): a espera é de rede e não há estado
+compartilhado entre as requisições. O GIL não atrapalha porque o tempo é gasto
+em `socket.recv`.
+
+### Armadilhas da API AFLUX
+
+1. **`$paging(0,1)` devolve tudo, mas estoura em nspecies(3).** A API responde
+   HTTP 500 quando o resultado é grande demais. `nspecies(2)` devolve 351.136
+   entradas de uma vez (122 MB); `nspecies(3)` falha em qualquer bloco acima de
+   64. O script tenta o bloco único e cai para paginação de 64 em 64.
+2. **`$paging(n)` com n>0 é índice de página (1-based), não offset.** Devolve
+   sempre 64 entradas. Página além do fim vem **vazia**, não com erro — é assim
+   que se detecta o fim.
+3. **Rajadas devolvem `DB Fail!null` ou `Lux Fail`.** Precisa de backoff entre
+   chamadas. O erro é transitório: a mesma consulta passa segundos depois.
+4. **`Pearson_symbol_relax` derruba a consulta com HTTP 500** quando pedido
+   junto com os demais campos. Fica de fora; `spacegroup_relax` já identifica a
+   simetria.
+5. **O nome do CIF varia por repositório.** `AFLOWDATA/LIB2_WEB/CZn/60` →
+   `CZn.60.cif` (pai.nome); `AFLOWDATA/ICSD_WEB/BCT/Cs1In3_...` →
+   `Cs1In3_....cif` (nome). Tentar os dois candidatos em ordem.
+
+### Escala real (medida 2026-12-21)
+
+| nspecies | entradas | como foi medido |
+|---|---|---|
+| 1 | 40.643 | bloco único |
+| 2 | 351.136 | bloco único |
+| 3 | ~2,6–3,2 M | paginação: página 40.000 cheia, 50.000 vazia |
+| 4 | 8.185 | bloco único |
+
+Total ~3 milhões de entradas. A 0,061 s/entrada com 16 threads são **~50–61 h**
+de download de CIF — não cabe em um Job só (limite de 8 h). Por isso o script
+tem `--shard i/n`: fatia as entradas por índice (`entries[i::n]`, não bloco
+contíguo, para que cada shard pegue entradas espalhadas e não um repositório só) e
+nomeia as partes com o shard, então rodar `--shard 0/8` até `7/8` cobre o
+conjunto sem sobreposição. `--skip-existing` retoma um shard interrompido.
+
+### Medição de referência (nspecies=4, Job real)
+
+8.185 entradas, 16 threads, **321 s** (0,039 s/entrada), 1 parte de 4,35 MB,
+1 commit. Qualidade: 100% de CIF, `band_gap`, `formation_energy` e `spacegroup`
+preenchidos. Famílias: 5.044 óxidos, 1.905 other, 578 heavy_fermion, 542
+cuprates, 64 ferrites, 52 Chevrel.
+
+## 3.8.2 Método de paralelização (para fontes de payload pequeno)
 
 O gargalo dos Jobs não é rede nem disco: é o parse por material
 (`Structure.from_dict` + `to(fmt="cif")`, ~9 ms cada, Python puro, segura o
