@@ -415,6 +415,8 @@ def build_rows(entries, with_cif, workers=16):
     cifs = [""] * len(entries)
     if with_cif and keep:
         done = 0
+        last_beat = time.monotonic()
+        last_progress = last_beat
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = {ex.submit(_fetch_cif, entries[i].get("aurl")): i for i in keep}
             for fut in as_completed(futures):
@@ -425,10 +427,27 @@ def build_rows(entries, with_cif, workers=16):
                     log.warning("cif falhou auid=%s err=%s",
                                 entries[i].get("auid"), str(e)[:100])
                 done += 1
+                now = time.monotonic()
+                last_progress = now
                 if done % 500 == 0:
                     ok = sum(1 for c in cifs if c)
                     log.info("cif %d/%d ok=%d elapsed=%.0fs",
-                             done, len(keep), ok, time.monotonic() - t0)
+                             done, len(keep), ok, now - t0)
+                # Watchdog: o servidor do AFLOW pode parar de responder sem
+                # fechar a conexao, e as threads ficam penduradas no socket. Sem
+                # este heartbeat o processo parece vivo mas nao avanca — foi o
+                # sintoma observado. O timeout de 30 s por requisicao limita a
+                # espera individual; aqui se detecta a parada coletiva.
+                if now - last_beat >= 120:
+                    log.info("heartbeat cif %d/%d ok=%d pendentes=%d parado=%.0fs",
+                             done, len(keep), sum(1 for c in cifs if c),
+                             len(futures) - done, now - last_progress)
+                    last_beat = now
+                if now - last_progress >= 600:
+                    log.error("watchdog: nenhum CIF completou em %.0fs "
+                              "done=%d/%d pendentes=%d — download travado",
+                              now - last_progress, done, len(keep),
+                              len(futures) - done)
 
     rows = []
     for i in keep:

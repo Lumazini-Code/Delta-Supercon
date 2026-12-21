@@ -290,6 +290,39 @@ contíguo, para que cada shard pegue entradas espalhadas e não um repositório 
 nomeia as partes com o shard, então rodar `--shard 0/8` até `7/8` cobre o
 conjunto sem sobreposição. `--skip-existing` retoma um shard interrompido.
 
+### Janelas e retomada (corrigido 2026-12-21)
+
+**O upload precisa acontecer por janela, não no fim.** A versão anterior
+acumulava partes no `BatchUploader` e só fazia commit ao chegar em 25 partes.
+Como nspecies=1 gera apenas ~3 partes, o commit nunca acontecia durante a
+execução: o job `aflow-ns12` baixou 23.000 de 40.643 CIFs em 12 min e, ao ser
+cancelado, **não deixou nada no Hub**. Regra: cada janela de `--window`
+(padrão 2.000 entradas) é convertida, gravada e commitada na hora
+(`batch_size=1`), então uma interrupção custa no máximo uma janela.
+
+**O nome da janela é determinístico** (`aflow-ns<N>-s<i>of<n>-w<NNNNN>.parquet`,
+índice da janela, não contador global), o que torna `--skip-existing` uma
+checagem de existência no Hub. Isso substitui o esquema antigo de `part-NNNN`,
+que dependia de um contador que reiniciava a cada execução.
+
+**`get_paths_info` devolve lista vazia quando o caminho não existe — não
+levanta exceção.** A checagem antiga fazia `try: get_paths_info(...); return
+True`, ou seja, respondia "existe" para qualquer caminho e a retomada pularia
+tudo. A resposta correta é `bool(info)`.
+
+**Watchdog no download de CIF.** O servidor do AFLOW pode parar de responder sem
+fechar a conexão, e as threads ficam penduradas no socket: o processo parece
+vivo e o log fica mudo. `build_rows` emite heartbeat a cada 120 s com
+`parado=<s desde o último CIF>` e um ERROR se nenhum CIF completar em 600 s.
+Se o heartbeat parar de aparecer, o download travou — é esse o sinal, não a
+ausência de log.
+
+**Throughput varia muito com o estado do servidor.** A mesma janela de 2.000
+entradas levou 272 s na execução de retomada (0,136 s/entrada) contra 0,032–0,061
+s/entrada na medição de referência — o servidor do AFLOW limita por IP e a taxa
+cai quando há outra execução recente. Não é bug do script; o watchdog distingue
+lentidão (heartbeat com `parado` baixo) de travamento (`parado` alto).
+
 ### Medição de referência (nspecies=4, Job real)
 
 8.185 entradas, 16 threads, **321 s** (0,039 s/entrada), 1 parte de 4,35 MB,
