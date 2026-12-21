@@ -39,3 +39,32 @@ apresentada como fato.
 - Recursos controlados por variável de ambiente são ativos por padrão (opt-out).
 - Registrar descobertas de arquitetura e protocolo neste arquivo conforme forem
   encontradas, para o próximo agente não redescobrir.
+
+## Logging obrigatório
+
+Todo script precisa de log detalhado e estruturado: é o que permite depurar e
+verificar o procedimento — detectar deadlock, travamento silencioso, degradação
+em runtime e bug de ordem de execução, que não aparecem como exceção.
+
+- **Use `logging`**, não `print`. Uma linha por evento, com timestamp,
+  nível, módulo e mensagem; JSON Lines quando o script for longo ou rodar em
+  background (`logs/<nome>-<timestamp>.jsonl`) e o progresso resumido no
+  stderr.
+- **Nível e conteúdo**: DEBUG (formas/tamanhos, batch, dispositivo, seed),
+  INFO (etapa iniciada/concluída, contagens, duração), WARNING (dado faltando,
+  valor fora do intervalo, fallback), ERROR (falha com stack trace e contexto).
+- **Cada etapa anuncia início e fim** com contadores: linhas lidas/descartadas,
+  nº de materiais por família, taxa de ausência por propriedade, época/step,
+  loss e métrica, tempo decorrido e tempo restante estimado.
+- **Heartbeat / watchdog**: processo longo (mais de ~1 min) emite um INFO
+  periódico enquanto avança. Se o heartbeat parar, o processo travou — isso é
+  o sinal de deadlock, não a ausência de log.
+- **Nunca engula exceção**: `except Exception:` sem log/raise esconde
+  degradação. Logue e repropague (ou registre explicitamente o fallback).
+- **Identificadores rastreáveis**: nome do dataset/arquivo, versão do
+  commit, seed e caminho de saída em toda execução, para o log ligar o
+  resultado a uma reprodutibilidade.
+- **Sem segredo no log**: tokens, chaves e caminhos sensíveis nunca são
+  impressos.
+- Checar ao final: o log existe, cobre todas as etapas e permite reconstruir o
+  que aconteceu sem rodar o script de novo.
