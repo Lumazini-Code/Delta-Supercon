@@ -192,6 +192,46 @@ Em ordem de impacto no plano do `PROJECT.md`.
   fontes) — hoje o tier mede completude de propriedades, não qualidade de
   cálculo.
 
+## 3.8 Método padrão: paralelizar o parse com ProcessPoolExecutor
+
+O gargalo dos Jobs não é rede nem disco: é o parse por material
+(`Structure.from_dict` + `to(fmt="cif")`, ~9 ms cada, Python puro, segura o
+GIL). Medido no `mp-dump-resume` com `cpu-upgrade`: **CPU 12% de 8 vCPU**
+(~1 core) e 3,3 GB de 32 GB. Ou seja, 7 cores parados.
+
+**Regra adotada em todo script de ingestão:**
+
+1. **Workers = vCPU - 1.** Um core fica para o processo pai, que faz o trabalho
+   serial (download, `gzip.decompress`, `json.loads`, pandas, upload). Deixar
+   a folga também evita thrashing quando o container reporta mais vCPU do que
+   entrega de fato. `--workers N` permite fixar manualmente.
+2. **Distribuição round-robin** (`items[i::workers]`), nunca blocos contíguos:
+   os materiais não têm custo uniforme (nsites varia muito) e o round-robin
+   equilibra melhor.
+3. **Payload mínimo para o worker.** Não mandar o shard inteiro por pickle:
+   no MP dump vai só a fatia do dict colunar; no Alexandria, listas de tuplas.
+   Pickle de objeto grande custa mais que o parse.
+4. **Descompressão e `json.loads` ficam no pai** — são C e rápidos; paralelizar
+   só o que é Python puro.
+5. **Fallback serial** quando o lote é pequeno (`n < workers * 50`): o custo de
+   subir o pool não se paga.
+6. **`pool.shutdown(wait=True)` antes do `flush()`** do upload, para não
+   derrubar worker no meio de um commit.
+7. **Enviar em lotes pequenos (`BATCH_KEYS = 2000`), nunca o shard inteiro por
+   worker.** Fatiar o dict colunar em `workers` cópias faz cada processo receber
+   uma cópia de `calcs_reversed` (o grosso do payload) e o Job morre por OOM: um
+   shard do MP de 156 MB comprimido vira centenas de MB de dict, ×7 workers.
+   Com lotes de 2.000 chaves o pico medido é 151 MB para 6.000 materiais.
+8. **Detectar a cota real do container, não `os.cpu_count()`.** Dentro do Job,
+   `os.cpu_count()` devolve os cores do **host** (64), não a cota do flavor
+   (8 no `cpu-upgrade`); dimensionar por ele cria 63 workers disputando 8 cores
+   e fica mais lento que serial. Ler `/sys/fs/cgroup/cpu.max` (v2) ou
+   `cpu.cfs_quota_us`/`cpu.cfs_period_us` (v1).
+
+**Medido localmente** (400 materiais sintéticos, 11 workers): MP dump 0,31 s →
+0,06 s (**5,2×**), Alexandria 0,30 s → 0,05 s (**5,8×**), resultado idêntico ao
+serial.
+
 ## 3.9 Execução em escala no Hugging Face (2026-12-21)
 
 O dataset real não passa pela máquina local: cada fonte é ingerida por um
