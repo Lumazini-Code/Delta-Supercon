@@ -367,7 +367,17 @@ def main():
         except Exception as ex:
             log.error("leitura falhou %s: %s", e.filename, str(ex)[:150])
             continue
-        df = parse_entry(raw, "mp_dump", "v2022.10.28", sha)
+        # Um membro corrompido na origem (CRC do gzip quebrado) nao pode
+        # derrubar o Job inteiro: o erro fica registrado com o nome do membro e
+        # o laco segue. O membro idx 88 do figshare 43350447 tem o CRC quebrado
+        # e foi recuperado a parte (scripts/recover_shard88.py).
+        try:
+            df = parse_entry(raw, "mp_dump", "v2022.10.28", sha)
+        except Exception as ex:
+            log.error("parse falhou %s comp=%d: %s %s", e.filename,
+                      e.compress_size, type(ex).__name__, str(ex)[:150])
+            del raw
+            continue
         del raw
         if df.empty:
             log.warning("entrada vazia %s", e.filename)

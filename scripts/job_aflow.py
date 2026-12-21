@@ -302,12 +302,17 @@ class BatchUploader:
 
 
 def _part_exists(repo, path_in_repo):
-    """Diz se uma parte ja esta no Hub (retomada de shard interrompido)."""
+    """Diz se uma parte ja esta no Hub (retomada de shard interrompido).
+
+    get_paths_info devolve lista vazia quando o caminho nao existe — nao levanta
+    excecao. Tratar "sem excecao" como "existe" faria a retomada pular tudo.
+    """
     from huggingface_hub import HfApi
 
     try:
-        HfApi().get_paths_info(repo_id=repo, paths=[path_in_repo], repo_type="dataset")
-        return True
+        info = HfApi().get_paths_info(repo_id=repo, paths=[path_in_repo],
+                                      repo_type="dataset")
+        return bool(info)
     except Exception as e:
         log.warning("checagem de parte falhou path=%s err=%s", path_in_repo, str(e)[:100])
         return False
@@ -452,7 +457,9 @@ def main():
     ap.add_argument("--shard", default="0/1",
                     help="fatia i/n das entradas de cada nspecies, ex: 0/8")
     ap.add_argument("--skip-existing", action="store_true",
-                    help="pula partes que ja existem no Hub (retomada)")
+                    help="pula janelas que ja existem no Hub (retomada)")
+    ap.add_argument("--window", type=int, default=2000,
+                    help="entradas por janela; cada janela vira um commit")
     ap.add_argument("--repo", default=REPO)
     args = ap.parse_args()
 
@@ -467,9 +474,13 @@ def main():
     log.info("shard %d/%d workers=%d cif=%s", shard_i, shard_n, args.workers,
              not args.no_cif)
 
-    uploader = BatchUploader(args.repo, "parts/aflow")
-    part = 0
+    # Um commit por janela: o progresso fica no Hub a cada ~2000 entradas, entao
+    # uma interrupcao (cancelamento, timeout do Job, queda da rede) custa no
+    # maximo uma janela. O nome da janela e deterministico a partir do indice,
+    # o que torna a retomada uma simples checagem de existencia no Hub.
+    uploader = BatchUploader(args.repo, "parts/aflow", batch_size=1)
     total = 0
+    skipped = 0
     for n in ns:
         entries = query_aflux(n, args.limit)
         if not entries:
@@ -482,31 +493,39 @@ def main():
             entries = entries[shard_i::shard_n]
             log.info("nspecies=%d shard %d/%d entradas=%d",
                      n, shard_i, shard_n, len(entries))
-        df = build_rows(entries, with_cif=not args.no_cif, workers=args.workers)
-        if df.empty:
-            log.warning("nspecies=%d sem formulas parseaveis", n)
-            continue
-        for c in NUMERIC_PROPS:
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce")
-        df = finalize(df, "aflux-nspecies-" + str(n))
-        for start in range(0, len(df), CHUNK_ROWS):
-            chunk = df.iloc[start:start + CHUNK_ROWS]
+        n_win = (len(entries) + args.window - 1) // args.window
+        log.info("nspecies=%d entradas=%d janelas=%d window=%d",
+                 n, len(entries), n_win, args.window)
+        for w in range(n_win):
             name = ("aflow-ns" + str(n) + "-s" + str(shard_i) + "of" + str(shard_n)
-                    + "-part-" + format(part, "04d") + ".parquet")
-            if args.skip_existing and _part_exists(args.repo, "parts/aflow/" + name):
-                log.info("parte ja existe, pulando %s", name)
-                part += 1
+                    + "-w" + format(w, "05d") + ".parquet")
+            repo_path = "parts/aflow/" + name
+            if args.skip_existing and _part_exists(args.repo, repo_path):
+                skipped += 1
+                log.info("janela ja no Hub, pulando %s", name)
                 continue
-            uploader.add(chunk, name)
-            part += 1
-            total += len(chunk)
-        log.info("nspecies=%d concluido linhas=%d total=%d elapsed=%.0fs",
-                 n, len(df), total, time.monotonic() - t0)
+            win = entries[w * args.window:(w + 1) * args.window]
+            df = build_rows(win, with_cif=not args.no_cif, workers=args.workers)
+            if df.empty:
+                log.warning("nspecies=%d janela=%d sem linhas", n, w)
+                continue
+            for c in NUMERIC_PROPS:
+                if c in df.columns:
+                    df[c] = pd.to_numeric(df[c], errors="coerce")
+            df = finalize(df, "aflux-nspecies-" + str(n))
+            uploader.add(df, name)
+            uploader.flush()
+            total += len(df)
+            log.info("progresso nspecies=%d janela=%d/%d linhas=%d total=%d "
+                     "puladas=%d elapsed=%.0fs",
+                     n, w + 1, n_win, len(df), total, skipped,
+                     time.monotonic() - t0)
+        log.info("nspecies=%d concluido total=%d puladas=%d elapsed=%.0fs",
+                 n, total, skipped, time.monotonic() - t0)
 
     uploader.flush()
-    log.info("concluido linhas=%d partes=%d commits=%d em %.0fs",
-             total, part, uploader.sent // uploader.batch_size + 1, time.monotonic() - t0)
+    log.info("concluido linhas=%d partes=%d puladas=%d em %.0fs",
+             total, uploader.sent, skipped, time.monotonic() - t0)
     return 0
 
 
