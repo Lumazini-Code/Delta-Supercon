@@ -472,6 +472,49 @@ API, entao trocar de hostname nao contorna a saturacao.
   milhoes de entradas / 64 por pagina = ~47 mil requisicoes, contra 3 milhoes
   de CIFs.
 
+### BLOQUEIO: o servidor do AFLOW recusa os IPs dos HF Jobs (2026-12-21)
+
+Depois de varias rajadas, o servidor do AFLOW passou a **recusar conexoes dos
+IPs da AWS** usados pelos HF Jobs. O sintoma e `Connection timed out` (Errno
+110) em todas as tentativas, nao `DB Fail` nem HTTP 500.
+
+Teste de dentro de um Job (`scripts/net_test.py`):
+
+```
+aflow.org            ip=152.3.67.67   FALHOU 25.1s  <urlopen error timed out>
+aflowlib.duke.edu    ip=152.3.67.67   FALHOU 25.0s  <urlopen error timed out>
+aflowlib.org         ip=152.3.67.67   FALHOU 25.0s  <urlopen error timed out>
+huggingface.co       ip=10.0.247.96   OK 31936 bytes 0.0s
+```
+
+**O DNS resolve normalmente** (`152.3.67.67`), entao nao e problema de
+resolucao: o pacote sai e nao volta. O Hugging Face responde na mesma execucao,
+logo a rede do Job esta boa — o bloqueio e do lado do AFLOW.
+
+Do host do usuario, no mesmo momento: `200` em 1,0–1,6 s, tres tentativas
+seguidas. **O bloqueio e por IP de origem, nao por conta nem por chave.**
+
+IPs de Job observados antes do bloqueio: 54.197.154.154, 3.221.102.88,
+54.175.197.129, 13.216.70.222 — todos faixas da AWS. O servidor do Duke
+provavelmente bloqueou a faixa inteira depois das rajadas.
+
+### Consequencia
+
+O pipeline `fonte -> HF Job -> Hub` **nao funciona para o AFLOW enquanto o
+bloqueio durar**. As opcoes, em ordem de custo:
+
+1. **Esperar o bloqueio expirar.** Bloqueios por faixa costumam ser temporarios
+   (horas a dias). Barato, mas sem prazo garantido.
+2. **Rodar no host do usuario** e subir para o Hub. O host alcanca o servidor.
+   Com o metodo novo (64 estruturas por requisicao), o `nspecies=3` (~3 M) sao
+   ~47 mil requisicoes a 0,0585 s/entrada = **~49 h** de maquina ocupada.
+3. **Rodar no Kaggle**, que tem IPs diferentes. Precisa testar se o Kaggle
+   alcanca o `aflow.org` antes de contar com isso.
+4. **Proxy/tunel** para sair por outro IP. Adiciona dependencia e fragilidade.
+
+**O que ja esta no Hub nao se perde**: 18 janelas do `nspecies=1` (36 mil
+linhas, 96% com CIF) e o `nspecies=4` completo (8.185 linhas, 100%).
+
 ## 3.8.2 Método de paralelização (para fontes de payload pequeno)
 
 O gargalo dos Jobs não é rede nem disco: é o parse por material
