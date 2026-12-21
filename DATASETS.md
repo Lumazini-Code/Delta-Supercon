@@ -215,3 +215,87 @@ n_structures, split, family_holdout
 - **AIMA 19.4.2**: maximizar utilidade, não acurácia — a loss reflete o custo.
 - **AIMA 21.5**: generalização — arquitetura, regularização, perturbação.
 - **AIMA 13.5**: grafo causal e confundidores (o que "aprender física" exige).
+
+## 6. Onde o pipeline roda
+
+Verificado em 2026-12-21 (docs oficiais do Hub, API do HF e teste local com
+DuckDB).
+
+### 6.1 Papéis
+
+- **Hugging Face Hub** — armazenamento versionado e camada de consulta. O
+  dataset canônico (§5.4) vive aqui em Parquet + dataset card.
+- **HF Jobs** — execução da ingestão e da curadoria na nuvem, com saída de rede
+  para baixar das fontes originais (Figshare, MDR do NIMS, API do MP, dump do
+  OQMD) e escrever o resultado no Hub no mesmo Job.
+- **Kaggle** — treino pesado (GNN, two-tower). Não cabe no crédito de CPU.
+- **Local** — auditoria e gate via DuckDB `hf://`, sem baixar nada.
+
+### 6.2 Crédito e hardware (PRO)
+
+PRO custa US$ 9/mês e inclui **US$ 2/mês de compute**, que valem para Jobs.
+Jobs exigem saldo positivo.
+
+| Flavor | vCPU | RAM | Disco efêmero | US$/h | Horas com US$ 2 |
+|---|---|---|---|---|---|
+| CPU Basic | 2 | 16 GB | 50 GB | 0.01 | ~200 |
+| CPU Upgrade | 8 | 32 GB | 50 GB | 0.03 | ~66 |
+| CPU XL | 16 | 124 GB | 1000 GB | 1.00 | ~2 |
+| CPU Performance | 32 | 256 GB | 1024 GB | 1.90 | ~1 |
+
+Storage: free é best-effort no público e 100 GB no privado; PRO dá até 10 TB
+públicos incluídos e 1 TB privado.
+
+### 6.3 O que cabe em cada fonte
+
+| Fonte | Tamanho | Onde processar |
+|---|---|---|
+| 3DSC (Figshare) | pequeno | CPU Basic |
+| SuperCon (MDR/NIMS) | pequeno | CPU Basic |
+| MP dump (`all_mp_tasks`) | 14 GB | CPU Basic (cabe nos 50 GB) |
+| OQMD dump MySQL | ~100 GB | **em partes**, CPU Upgrade (ver 6.4) |
+| OMAT24 | centenas de GB | já está no Hub; não baixar |
+
+### 6.4 OQMD em partes (CPU Upgrade)
+
+O dump MySQL do OQMD (~100 GB, v1.7) não cabe nos 50 GB de disco efêmero do
+CPU Basic nem do CPU Upgrade. O processamento é feito **em partes**, com o
+CPU Upgrade (8 vCPU, 32 GB RAM, US$ 0.03/h):
+
+1. **Baixar só o necessário.** O dump é um arquivo MySQL; em vez de baixar
+   tudo, baixar por tabela/partição (ou usar o dump compactado e extrair
+   apenas as tabelas de estrutura e propriedades).
+2. **Fatiar por faixa de id de material** (ex.: 50 mil ids por parte). Cada
+   parte cabe com folga nos 50 GB de disco e nos 32 GB de RAM.
+3. **Um Job por parte**, com `--timeout` e retomada idempotente: o script
+   grava `part_<i>.parquet` no Hub e registra o último id concluído; se o Job
+   morrer, o próximo parte dali.
+4. **Consolidar no fim**: um Job leve lê as partes via `hf://` (DuckDB/Polars)
+   e escreve o Parquet único com o esquema canônico.
+5. **Custo estimado**: ~66 h de CPU Upgrade com US$ 2/mês; se o processamento
+   total passar disso, dividir entre meses ou usar CPU Basic para as partes
+   menores (o gargalo é disco, não CPU).
+
+### 6.5 Fluxo
+
+```
+Job (CPU Basic / CPU Upgrade)
+  ├─ baixa da fonte original (Figshare / MDR / API MP / dump OQMD em partes)
+  ├─ normaliza, deduplica (StructureMatcher), atribui família, gera splits
+  └─ push Parquet + dataset card → Hub
+        ↓
+DuckDB hf:// (auditoria, gate §5.6, baselines)   [local, sem download]
+        ↓
+Kaggle (treino GNN / two-tower)
+```
+
+### 6.6 Cuidados
+
+- `HF_TOKEN` vai como *secret* do Job, nunca no código.
+- Job tem timeout: partes pequenas e retomada idempotente.
+- O caminho `hf://` usa o layout real dos arquivos (`data/train-*.parquet`),
+  não o caminho convertido do `datasets-server`.
+- O `datasets-server` só consulta dataset "válido" (viewer habilitado); para
+  os demais, usar DuckDB `hf://` direto.
+- Sem crédito (conta free), Jobs não rodam; a ingestão pode ser feita no
+  Kaggle ou localmente, e o Hub continua servindo de armazenamento e consulta.

@@ -1,0 +1,18 @@
+# Dados baixados e derivados (grandes, reproduzíveis por scripts/)
+data/raw/*
+!data/raw/RAW.md
+data/samples/*.csv
+data/samples/*.txt
+data/samples/*.json
+
+# Logs de execução
+logs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+
+# Sistema
+.DS_Store
