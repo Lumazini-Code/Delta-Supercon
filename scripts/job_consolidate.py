@@ -139,6 +139,19 @@ def scan_part(path):
     return best, agg
 
 
+def enrich(d, agg):
+    """Aplica os agregados de Tc e a lista de fontes a um bloco de linhas."""
+    a = d["formula_reduced"].map(agg)
+    d = d.copy()
+    d["Tc_K"] = [v[0] / v[1] if v[1] else np.nan for v in a]
+    d["Tc_std"] = [float(np.sqrt(max(0.0, (v[2] / v[1]) - (v[0] / v[1]) ** 2)))
+                   if v[1] > 1 else 0.0 for v in a]
+    d["n_measurements"] = [v[1] for v in a]
+    d["Tc_censoring_L"] = [v[3] for v in a]
+    d["also_in"] = [",".join(sorted(v[4])) for v in a]
+    return d
+
+
 def collect_winners(path, winners):
     """Passada 2: devolve as linhas vencedoras desta parte.
 
@@ -210,41 +223,60 @@ def consolidate(repo, holdout_family, seed, workers):
     log.info("passada 1 concluida formulas=%d em %.0fs",
              len(best), time.monotonic() - t1)
 
-    # ---- passada 2: materializa so as vencedoras ----
+    # ---- passada 2: materializa so as vencedoras, em blocos para disco ----
+    # O CIF e o que domina a memoria (3,2 M x ~1,1 KB = 3,4 GB). Manter o df
+    # inteiro e depois fazer df[keep] duplica para ~8,5 GB e estoura os 16 GB
+    # do cpu-basic. Aqui cada bloco e escrito no parquet e descartado, entao o
+    # pico fica no tamanho de UM bloco.
     by_part = {}
     for f, (s, pi, ri) in best.items():
         by_part.setdefault(pi, {})[f] = ri
     log.info("passada 2: partes com vencedoras=%d", len(by_part))
 
+    out = Path("/tmp/final")
+    out.mkdir(parents=True, exist_ok=True)
+    pq = out / "canonical.parquet"
+    if pq.exists():
+        pq.unlink()
+
     t2 = time.monotonic()
-    frames = []
+    written = 0
+    writer = None
+    seen = set()
     for n, pi in enumerate(sorted(by_part)):
         d = collect_winners(parts[pi], by_part[pi])
-        if d is not None and not d.empty:
-            frames.append(d)
+        if d is None or d.empty:
+            continue
+        # dedupe entre partes: a mesma formula pode vencer em duas partes com
+        # score igual; a primeira que aparece fica.
+        d = d[~d["formula_reduced"].isin(seen)]
+        if d.empty:
+            continue
+        seen.update(d["formula_reduced"].tolist())
+        d = enrich(d, agg)
+        d = d[[c for c in CANONICAL_COLUMNS if c in d.columns]]
+        if writer is None:
+            import pyarrow as pa
+            import pyarrow.parquet as pqw
+            writer = pqw.ParquetWriter(pq, pa.Table.from_pandas(d, preserve_index=False).schema,
+                                       compression="zstd")
+        writer.write(pa.Table.from_pandas(d, preserve_index=False))
+        written += len(d)
+        del d
         if (n + 1) % 50 == 0:
             log.info("passada 2: %d/%d partes linhas=%d %.0fs",
-                     n + 1, len(by_part), sum(len(x) for x in frames),
-                     time.monotonic() - t2)
-    df = pd.concat(frames, ignore_index=True)
-    frames = None
-    log.info("passada 2 concluida linhas=%d em %.0fs",
-             len(df), time.monotonic() - t2)
+                     n + 1, len(by_part), written, time.monotonic() - t2)
+    if writer is not None:
+        writer.close()
+    log.info("passada 2 concluida linhas=%d em %.0fs bytes=%d",
+             written, time.monotonic() - t2, pq.stat().st_size)
 
-    # dedupe final: uma linha por formula (a vencedora ja foi escolhida, mas
-    # duas partes podem ter escolhido a mesma formula com score igual)
-    df = df.drop_duplicates("formula_reduced", keep="first")
-    log.info("dedupe final linhas=%d", len(df))
-
-    # ---- agregados de Tc e fontes ----
-    a = df["formula_reduced"].map(agg)
-    df["Tc_K"] = [v[0] / v[1] if v[1] else np.nan for v in a]
-    df["Tc_std"] = [float(np.sqrt(max(0.0, (v[2] / v[1]) - (v[0] / v[1]) ** 2)))
-                    if v[1] > 1 else 0.0 for v in a]
-    df["n_measurements"] = [v[1] for v in a]
-    df["Tc_censoring_L"] = [v[3] for v in a]
-    df["also_in"] = [",".join(sorted(v[4])) for v in a]
-    a = None
+    # O restante do pipeline (rotulos, splits, gate, audit) precisa das colunas
+    # escalares, nao do CIF. Reler sem structure_cif mantem o df em ~0,8 GB.
+    df = pd.read_parquet(pq, columns=[c for c in CANONICAL_COLUMNS
+                                      if c != "structure_cif"])
+    log.info("releitura sem cif linhas=%d mem=%.2f GB", len(df),
+             df.memory_usage(deep=True).sum() / 2**30)
     agg = None
     best = None
 
@@ -302,12 +334,8 @@ def consolidate(repo, holdout_family, seed, workers):
     log.info("gate failed=%s", failed)
 
     # ---- escrita ----
-    out = Path("/tmp/final")
-    out.mkdir(parents=True, exist_ok=True)
-    keep = [c for c in CANONICAL_COLUMNS if c in df.columns]
-    df = df[keep]
-    pq = out / "canonical.parquet"
-    df.to_parquet(pq, index=False, compression="zstd")
+    # O parquet ja foi escrito em blocos na passada 2, com o CIF. Aqui so se
+    # confere o resultado; reescrever exigiria ter o CIF em memoria de novo.
     log.info("parquet linhas=%d bytes=%d", len(df), pq.stat().st_size)
 
     audit = {
