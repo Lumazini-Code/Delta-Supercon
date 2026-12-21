@@ -40,6 +40,15 @@ apresentada como fato.
 - Registrar descobertas de arquitetura e protocolo neste arquivo conforme forem
   encontradas, para o próximo agente não redescobrir.
 
+## Documentos do projeto
+
+- `PROJECT.md` — plano do modelo (two-tower, torre de física sem composição).
+- `DATASETS.md` — levantamento das fontes e regras de curadoria.
+- `docs/PIPELINE.md` — o que `scripts/build_dataset.py` faz, as armadilhas já
+  encontradas e os métodos discutidos que ainda não foram escritos.
+- `data/processed/` é derivado e ignorado pelo Git; versiona-se só a evidência
+  (`audit.json`, card `README.md` e `sample.jsonl`).
+
 ## Logging obrigatório
 
 Todo script precisa de log detalhado e estruturado: é o que permite depurar e

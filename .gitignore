@@ -5,6 +5,13 @@ data/samples/*.csv
 data/samples/*.txt
 data/samples/*.json
 
+# Dataset montado: grande e reproduzível por scripts/build_dataset.py.
+# Versiona-se apenas a evidência (audit, card, amostra e manifestos).
+data/processed/*
+!data/processed/audit.json
+!data/processed/README.md
+!data/processed/sample.jsonl
+
 # Logs de execução
 logs/
 

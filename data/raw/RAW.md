@@ -74,6 +74,57 @@ em `data/raw/MANIFEST.json`.
 - `candidates`: 18 cols (gap_pbe, e_hull, layer_group, family, magnetic,
   is_metal, sc_relevance, source).
 
+## 2.1 JARVIS-DFT 3D (baixado em 2026-12-21)
+
+Fonte: Figshare do NIST, `JARVIS-DFT 3D dataset (jdft_3d.json)`,
+doi 10.6084/m9.figshare.6815699.v11 — arquivo `jdft_3d-9-24-2025.json.zip`
+(48,4 MB, descompactado 254 MB), em `data/raw/jarvis/`.
+
+- **93.902 materiais, 64 campos** (o ColabFit tinha 83.421 só de Co e com
+  gap/hull nulos — este é o original).
+- Preenchimento: `optb88vdw_bandgap` 100%, `ehull` 100%,
+  `formation_energy_peratom` 100%, `optb88vdw_total_energy` 100%,
+  `density` 100%, `spg_number` 100%, `crys` 100%, `nat` 100%,
+  `magmom_outcar` 98,2%, `dimensionality` 99,4%, `mbj_bandgap` 23,0%,
+  `icsd` 22,2%, `bulk_modulus_kv` 34,5%, `shear_modulus_gv` 34,5%,
+  `elastic_tensor` 36,7%, `epsx` 64,3%, `max_ir_mode`/`min_ir_mode` 5,1%,
+  `dfpt_piezo_max_dij` 3,6%, `slme` 10,7%, `exfoliation_energy` 0,9%,
+  `hse_gap` 0,1%.
+- **`Tc_supercon`: 1.058 materiais (1,1%)**, 962 numéricos, Tc de 0 a 33,5 K.
+  É uma fonte de rótulo de supercondutividade **calculada** (não experimental).
+- 65.395 fórmulas únicas de 93.902 (30% de repetição de fórmula).
+- Campos de estrutura: `atoms` (lattice_mat + coords), `spg`, `spg_symbol`,
+  `nat`, `crys`, `dimensionality`, `reference` (mp-xxxx), `jid` (JVASP-xxxxx).
+- **`Tc_supercon` é o único campo de supercondutividade** — não há λ, ω_log,
+  DOS(E_F) nem Debye.
+
+## 2.2 Materials Project (API, amostra de 2026-12-21)
+
+Chave em `MP_API_KEY` (nunca no código). Script `scripts/fetch_mp.py`.
+Baixado: `data/raw/mp/summary_sample.jsonl` (2.000 materiais) e
+`phonon_sample.jsonl` (200 registros).
+
+- **Total no MP: 154.377 materiais**; `/materials/phonon/` tem **27.846**
+  registros.
+- Campos do summary (69 no schema): `material_id`, `formula_pretty`,
+  `formula_anonymous`, `chemsys`, `elements`, `nelements`, `nsites`,
+  `volume`, `density`, `band_gap`, `is_metal`, `is_magnetic`,
+  `total_magnetization`, `formation_energy_per_atom`, `energy_per_atom`,
+  `energy_above_hull`, `is_stable`, `symmetry` (crystal_system, symbol,
+  number, point_group), `phonon_IDs`, `has_props`, `deprecated`.
+- **`phonon_IDs` preenchido em 14,95%** da amostra (≈ 23 mil dos 154 mil).
+- Amostra: `band_gap > 0` 64%, `is_metal` 36%, `hull <= 0` 9%,
+  `deprecated` 0%, fórmula duplicada 28,6%.
+- Endpoint `/materials/phonon/`: campos `identifier`, `phonon_method`
+  (dfpt), `epsilon_static`, `born`, `thermal_displacement_data`,
+  `structure`, `total_dft_energy`, `supercell_matrix`, `primitive_matrix`,
+  `code`, `post_process_settings`, `calc_meta`. **Não tem λ, ω_log, DOS(E_F)
+  nem Debye** — só constantes dielétricas e cargas de Born.
+- **Não existe endpoint de supercondutividade/Tc no MP.**
+- Armadilhas da API: (a) sem `_fields` só volta `material_id`; (b) campos
+  inexistentes devolvem 400 com a lista; (c) `has_props.phonon` não é
+  filtrável; (d) urllib sem User-Agent leva **403** — mandar UA.
+
 ## 3. O que isso implica para o processamento no HF
 
 1. **SuperCon**: ler com `skiprows=[1]`; escolher Tc recomendado com fallback
