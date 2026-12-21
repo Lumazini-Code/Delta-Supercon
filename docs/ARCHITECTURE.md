@@ -249,14 +249,60 @@ clipping de log σ — sem isso a NLL é minimizada inflando σ sem aprender nad
    (`Σ (1/2σ²)L_task + log σ`), com peso por família na cabeça de
    classificação e recalibração depois.
 
+### Classificação por faixa de Tc — decidido: não como alvo principal
+
+A alternativa era discretizar Tc em faixas (baixa < 10 K, média 10–77 K, alta
+≥ 77 K) e treinar um classificador. É o que Wang et al. 2025 (Appl. Phys. A
+131, 622) fazem no SuperCon: 91% de F1 com random forest usando só a fórmula
+química. Medido no nosso dataset (14.069 supercondutores com Tc):
+
+| faixa | n | fração cuprate |
+|---|---|---|
+| baixa < 10 K | 6.770 | 3,2% |
+| média 10–77 K | 5.708 | 56,6% |
+| alta ≥ 77 K | 1.591 | **99,2%** (12 não-cuprates) |
+
+Por que não serve como alvo principal:
+
+1. **A faixa "alta" é um detector de cuprato.** 1.591 de 1.603 são cuprates.
+   Um baseline trivial "cuprate ⇒ alta" já dá acurácia 0,578 e F1 macro 0,435;
+   "maioria por família" dá 0,755 e 0,531. O classificador aprende família, que
+   é exatamente o atalho que o projeto existe para evitar (PROJECT.md §1). O
+   F1 de 91% da literatura é provavelmente inflado por isso e por split
+   aleatório com fórmulas duplicadas.
+2. **Joga fora a censura.** 1.495 `confirmed_non_sc` têm `L` (mediana 2,0 K;
+   235 com L < 1 K, 1.260 com L ≥ 1 K). Numa classificação de 3 classes eles
+   viram "baixa" — indistinguíveis de um supercondutor com Tc = 1,5 K (temos
+   1.938 com Tc < 2 K e 4.545 com Tc < 5 K) — ou são descartados. A loss
+   censurada usa o `L` exato de cada amostra.
+3. **Corta a distribuição no ponto mais denso.** Quantis de Tc: 10% 1,5 K;
+   25% 3,6 K; 50% 11,0 K; 75% 36,9 K; 90% 80,0 K. A mediana (11 K) cai em cima
+   do limite de 10 K; 57 amostras têm Tc exatamente 10 K e 31 exatamente 77 K.
+4. **Quebra a pergunta inversa e o perfil esperado** (PROJECT.md §6): "que
+   perfil físico tem um material com Tc = 45 K" não se responde com 3 classes.
+5. **Quebra a comparação com Allen–Dynes**, que devolve Tc contínuo.
+6. **A métrica esconde o erro.** Prever 76 K para 78 K é erro de fronteira, não
+   erro de física. MAPE em log(Tc) é a métrica honesta.
+
+O que **entra** no lugar:
+
+- **Alvo principal continua log(Tc) com loss censurada.**
+- **Cabeça binária "alta-Tc" (Tc ≥ 77 K)** como auxiliar/diagnóstica: mapeia
+  direto na decisão de descoberta (positivo raro, custo assimétrico) e dá
+  PR-AUC. É a pergunta de triagem que importa.
+- **Baseline só-família de 3 classes** como controle no gate: acurácia 0,755 e
+  F1 macro 0,531. Qualquer classificador tem de bater isso para alegar que
+  aprendeu física. É barato e é o número que o F1 de 91% da literatura não
+  reporta.
+- Se ainda se quiser a comparação por faixa, usar **regressão ordinal**
+  (CORAL/CORN) em vez de multiclass, porque as faixas são ordenadas — mas
+  continua sendo diagnóstico, não alvo.
+
 ### Ainda em aberto
 
 - **λ/ω_log/DOS(E_F)**: calcular DFPT para um subconjunto (HPC) ou ficar só
   com o conjunto DFT esparso? Hoje a decisão é ficar com o esparso; DFPT
   continua como possibilidade futura.
-- **Alvo de Tc alternativo**: classificação por faixa (baixa/média/alta) como
-  comparação — a censura preserva a informação de "sem transição até L" que a
-  classificação joga fora, então é só um baseline a mais.
 
 ## Fontes
 
@@ -304,6 +350,14 @@ Literatura (verificada por `web_search` em 2026-12-21):
   comparável ao nosso split por família).
 - *Equivariant Graph Neural Networks for Prediction of Tensor Material
   Properties*, arXiv 2406.03563 (2024) — https://arxiv.org/abs/2406.03563
+- Wang, Yang, Shi et al., *Discovery of novel High-Tc superconductors via
+  machine learning-based random forest model*, Appl. Phys. A 131, 622 (2025) —
+  https://doi.org/10.1007/s00339-025-08758-7 (16.413 compostos do SuperCon;
+  classificação em baixa < 10 K / média 10–77 K / alta ≥ 77 K com 91% de F1)
+- *A deep learning approach to censored regression* (Tobit likelihood,
+  censored MSE/MAE) — https://link.springer.com/article/10.1007/s10044-024-01216-9
+- *Deriving the Left-Censored Tobit Likelihood* —
+  https://www.clinicalbiostats.com/tutorials/graduate-statistics-econometrics/deriving-the-left-censored-tobit-likelihood/
 - *Two-Tower Encoder Architecture* (dual encoder, alinhamento contrastivo) —
   https://www.emergentmind.com/topics/two-tower-encoder-architecture
 
