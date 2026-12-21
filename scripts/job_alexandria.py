@@ -314,16 +314,21 @@ def process_shard(i, repo, uploader, pool=None, workers=1):
     tuples = list(df[cols].itertuples(index=False, name=None))
 
     if pool is not None and workers > 1 and len(tuples) >= workers * 50:
-        # Lotes de BATCH_ROWS: mandar o shard inteiro por worker duplica a
-        # memoria (o JSON de structure e o grosso do payload) e estoura a RAM.
+        # Lotes de BATCH_ROWS processados em ondas de N lotes (N = workers):
+        # limita a memoria (cada worker recebe so BATCH_ROWS linhas) e mantem
+        # todos os workers ocupados ao mesmo tempo.
         rows = []
         fail = 0
-        for start in range(0, len(tuples), BATCH_ROWS):
-            batch = tuples[start:start + BATCH_ROWS]
-            part_rows, part_fail = _convert_rows(batch)
-            rows.extend(part_rows)
-            fail += part_fail
-            del batch
+        # Lote adaptativo: BATCH_ROWS e teto de memoria, mas se o shard for
+        # pequeno o teto gera menos lotes que workers e a maioria fica ociosa.
+        batch_size = max(200, min(BATCH_ROWS, -(-len(tuples) // workers)))
+        batches = [tuples[i:i + batch_size] for i in range(0, len(tuples), batch_size)]
+        for w0 in range(0, len(batches), workers):
+            wave = batches[w0:w0 + workers]
+            for part_rows, part_fail in pool.map(_convert_rows, wave):
+                rows.extend(part_rows)
+                fail += part_fail
+            del wave
     else:
         rows, fail = _convert_rows(tuples)
 

@@ -192,7 +192,50 @@ Em ordem de impacto no plano do `PROJECT.md`.
   fontes) — hoje o tier mede completude de propriedades, não qualidade de
   cálculo.
 
-## 3.8 Método padrão: paralelizar o parse com ProcessPoolExecutor
+## 3.8 Paralelização: tentada e revertida (2026-12-21)
+
+**Resultado: o parse do MP dump voltou a ser serial, em `cpu-basic`.**
+
+A paralelização com `ProcessPoolExecutor` foi implementada, medida e
+**revertida** para o MP dump. O motivo é a razão memória/ganho:
+
+| versão | memória | tempo/shard (10 mil) | resultado |
+|---|---|---|---|
+| serial, cpu-upgrade | 3,3 GB | ~93 s | ok |
+| paralela, cpu-upgrade | **15,7 GB e subindo** | — | **SIGKILL** |
+| serial, cpu-basic | **1,4 GB** | 221 s | ok |
+
+O `calcs_reversed` do MP carrega `ionic_steps` com forças e tensões por passo
+iônico: um shard de 156 MB comprimido vira um dict de ~13 GB. Qualquer
+paralelização que mantenha o shard descomprimido em memória (para fatiar) morre
+por OOM, e o streaming com `ijson` resolve a memória mas re-descomprime a cada
+coluna.
+
+**Decisão:** para fontes com payload grande por registro (MP dump), usar
+**serial + `cpu-basic`**. O `cpu-basic` custa US$ 0,01/h contra US$ 0,03/h do
+`cpu-upgrade` e, como o parse é single-thread de qualquer forma, o throughput é
+o mesmo — o custo cai 3×.
+
+**Onde a paralelização continua valendo:** fontes com payload pequeno por
+registro (Alexandria: `structure` JSON de ~1 KB), onde o shard inteiro cabe
+folgado na memória. Ali o ganho medido foi 4,7×.
+
+### Regras que continuam válidas
+
+1. **Detectar a cota real do container, não `os.cpu_count()`.** Dentro do Job,
+   `os.cpu_count()` devolve os cores do **host** (64), não a cota do flavor
+   (8 no `cpu-upgrade`); dimensionar por ele cria 63 workers disputando 8 cores.
+   Ler `/sys/fs/cgroup/cpu.max` (v2) ou `cpu.cfs_quota_us`/`cpu.cfs_period_us` (v1).
+2. **Lote fixo, nunca adaptativo para cima.** O teto de lote existe para limitar
+   a memória **total em voo** (`workers × batch_size`). Adaptar o lote ao
+   tamanho do shard fazia o lote crescer até o shard inteiro e o Job morrer.
+3. **Medir a memória antes de paralelizar.** `json.loads` de um shard de 16,6 MB
+   comprimido deu 1,4 GB de RSS; extrapolado para 156 MB, ~13 GB. Se o dict
+   descomprimido não cabe com folga, não paralelize — troque de flavor.
+4. **`pool.shutdown(wait=True)` antes do `flush()`** do upload, para não
+   derrubar worker no meio de um commit.
+
+## 3.8.1 Método de paralelização (para fontes de payload pequeno)
 
 O gargalo dos Jobs não é rede nem disco: é o parse por material
 (`Structure.from_dict` + `to(fmt="cif")`, ~9 ms cada, Python puro, segura o

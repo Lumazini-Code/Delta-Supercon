@@ -5,6 +5,7 @@
 #   "pyarrow",
 #   "pymatgen",
 #   "huggingface_hub",
+#   "ijson",
 # ]
 # ///
 """Ingere o dump completo do Materials Project (all_mp_tasks) no dataset canonico.
@@ -251,6 +252,61 @@ def _parse_keys(sub):
     return rows
 
 
+def _iter_column(dec, column):
+    """Itera uma coluna do dict colunar sem carregar o shard inteiro.
+
+    Recebe o buffer JA descomprimido (descomprimir uma vez so) e usa ijson em
+    streaming: o dict completo custaria centenas de MB a GB, o streaming
+    devolve um valor por vez.
+    """
+    import ijson
+
+    for _, value in ijson.kvitems(dec, column):
+        yield value
+
+
+def _parse_records(batch):
+    """Worker: converte uma lista de (task_id, formula, calcs) em linhas.
+
+    Recebe apenas o necessario por material (nao o dict colunar inteiro), o que
+    mantem o pickle pequeno e a memoria do worker limitada ao lote.
+    """
+    from pymatgen.core import Structure
+
+    rows = []
+    for tid, formula, cr in batch:
+        red = reduce_formula(formula)
+        if not red:
+            continue
+        if not cr:
+            continue
+        out = (cr[0].get("output") or {})
+        cif = ""
+        sg = ""
+        try:
+            st = Structure.from_dict(out["structure"])
+            cif = st.to(fmt="cif")
+            sg = str(st.get_space_group_info()[1])
+        except Exception:
+            cif = ""
+        eps = out.get("epsilon_static") or []
+        mag = (out.get("outcar") or {}).get("total_magnetization")
+        rows.append({
+            "formula_reduced": red,
+            "spacegroup": sg,
+            "structure_cif": cif,
+            "band_gap": out.get("bandgap"),
+            "formation_energy": out.get("energy_per_atom"),
+            "eps_static": eps[0] if isinstance(eps, list) and eps else np.nan,
+            "magmom": mag,
+            # efermi e a ENERGIA de Fermi (eV), nao a densidade de estados no
+            # nivel de Fermi. Vai em coluna propria; DOS_EF continua ausente.
+            "efermi": out.get("efermi"),
+            "source_id": tid,
+        })
+    return rows
+
+
 def _slice_columnar(obj, keys):
     """Extrai um sub-dict colunar so com as chaves pedidas.
 
@@ -266,7 +322,10 @@ def _slice_columnar(obj, keys):
 
 # Lote de chaves por tarefa enviada a um worker. Limita a memoria: cada
 # worker recebe so este pedaco de calcs_reversed, nunca o shard inteiro.
-BATCH_KEYS = 2000
+# 200 e conservador de proposito: calcs_reversed carrega ionic_steps com
+# forcas e pode ter centenas de KB por material, entao o que importa e o
+# total EM VOO (workers x BATCH_KEYS), nao o tamanho do lote isolado.
+BATCH_KEYS = 200
 
 
 def parse_entry(raw, source, version, sha, pool=None, workers=1):
@@ -279,20 +338,54 @@ def parse_entry(raw, source, version, sha, pool=None, workers=1):
     worker (uma copia do dict por processo) estourava a RAM do Job: um shard de
     156 MB comprimido vira centenas de MB de dict e cada copia duplica isso.
     """
-    obj = json.loads(gzip.decompress(raw))
-    if not isinstance(obj, dict) or "task_id" not in obj:
+    # Streaming com ijson em 3 passadas sobre o MESMO buffer comprimido.
+    # json.loads do shard inteiro criava um dict de ~13 GB (medido: 16,6 MB
+    # comprimido -> 1,4 GB de RSS) e o Job morria por SIGKILL no maior shard.
+    # Cada passada re-descomprime (0,2 s) e devolve so uma coluna por vez.
+    # gzip.GzipFile sobre o buffer comprimido: descomprime sob demanda em vez
+    # de materializar o shard inteiro descomprimido (que no maior shard passa
+    # de 1 GB e, somado aos lotes em voo, estourava a RAM do Job).
+    dec = gzip.GzipFile(fileobj=io.BytesIO(raw))
+    ids = list(_iter_column(dec, "task_id"))
+    if not ids:
         return pd.DataFrame()
+    dec.seek(0)
+    formulas = list(_iter_column(dec, "formula_pretty"))
+    dec.seek(0)
 
-    keys = list(obj["task_id"].keys())
     rows = []
-    if pool is not None and workers > 1 and len(keys) >= workers * 50:
-        for start in range(0, len(keys), BATCH_KEYS):
-            batch = keys[start:start + BATCH_KEYS]
-            sub = _slice_columnar(obj, batch)
-            rows.extend(_parse_keys(sub))
-            del sub
-    else:
-        rows = _parse_keys(obj)
+    batch = []
+    # Nao adaptar para cima: o teto existe para limitar a memoria total em voo
+    # (workers x batch_size). Adaptar pelo tamanho do shard fazia o lote
+    # crescer ate o shard inteiro e o Job morrer por SIGKILL.
+    batch_size = BATCH_KEYS
+    pending = []
+
+    def _flush_wave():
+        nonlocal rows
+        if not pending:
+            return
+        if pool is not None and workers > 1:
+            for part in pool.map(_parse_records, pending):
+                rows.extend(part)
+        else:
+            for b in pending:
+                rows.extend(_parse_records(b))
+        pending.clear()
+
+    for i, calc in enumerate(_iter_column(dec, "calcs_reversed")):
+        if i >= len(ids):
+            break
+        batch.append((ids[i], formulas[i] if i < len(formulas) else None, calc))
+        if len(batch) >= batch_size:
+            pending.append(batch)
+            batch = []
+            if len(pending) >= workers:
+                _flush_wave()
+    if batch:
+        pending.append(batch)
+    _flush_wave()
+    del dec
 
     df = pd.DataFrame(rows)
     if df.empty:
