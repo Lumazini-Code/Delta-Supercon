@@ -215,3 +215,26 @@ não contra o próprio desenho).
 
 Treino no Kaggle (notebooks com GPU/TPU), pré-treino pesado no Kaggle; inferência
 local e, se a máquina não suportar, no Google Colab via Playwright (manual).
+
+## Fontes
+
+- Géron, *Hands-On Machine Learning* — cap. 2 (viés de amostragem, imputação
+  só no treino), cap. 3 (precisão/recall e ponto de operação), cap. 11
+  (regularização), cap. 15 (autoencoders, pré-treino não supervisionado).
+- Russell & Norvig, *AIMA* — 13.5 (grafo causal e confundidores), 19.4.1
+  (seleção de modelo contra validação held-out), 19.4.2 (maximizar utilidade,
+  não acurácia), 21.5 (generalização), 16.6 (valor da informação).
+- Xie & Grossman, CGCNN, Phys. Rev. Lett. 120, 145301 (2018) —
+  https://arxiv.org/abs/1710.10324
+- Choudhary & DeCost, ALIGNN, npj Comput. Mater. 7, 185 (2021) —
+  https://atomgptlab.github.io/alignn/
+- Magar et al., Crystal Twins, npj Comput. Mater. 8, 231 (2022) —
+  https://arxiv.org/abs/2205.01893
+- SPMat, Commun. Mater. (2025) — https://arxiv.org/abs/2504.20112
+- Riebesell et al., Matbench Discovery, Nature Machine Intelligence 7,
+  836–847 (2025) — https://matbench-discovery.materialsproject.org/
+- Allen & Dynes, *Transition temperature of strong-coupled superconductors
+  reanalyzed*, Phys. Rev. B 12, 905 (1975) — fórmula de Allen–Dynes
+  (https://doi.org/10.1103/PhysRevB.12.905)
+- Estado dos dados e decisões de arquitetura: `data/processed/audit.json`,
+  `docs/ARCHITECTURE.md`, `docs/PIPELINE.md`.

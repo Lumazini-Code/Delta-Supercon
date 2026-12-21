@@ -299,3 +299,26 @@ Kaggle (treino GNN / two-tower)
   os demais, usar DuckDB `hf://` direto.
 - Sem crédito (conta free), Jobs não rodam; a ingestão pode ser feita no
   Kaggle ou localmente, e o Hub continua servindo de armazenamento e consulta.
+
+## Fontes
+
+- SuperCon (NIMS) — https://doi.org/10.48505/nims.3739
+- 3DSC (SuperCon casado com MP/ICSD) — https://doi.org/10.6084/m9.figshare.c.6914407.v1
+- JARVIS-DFT 3D — https://doi.org/10.6084/m9.figshare.6815699.v11
+- Materials Project — https://materialsproject.org ; API
+  https://api.materialsproject.org
+- OQMD — https://oqmd.org/download
+- AFLOW / AFLOWLIB — https://aflow.org
+- Alexandria — https://alexandria.icams.rub.de
+- OMat24 — https://huggingface.co/facebook/OMAT24
+- Matbench — https://matbench.materialsproject.org
+- Matbench Discovery — https://matbench-discovery.materialsproject.org ;
+  Riebesell et al., Nature Machine Intelligence 7, 836–847 (2025)
+- MP Phonon Database v1.1 — Zenodo registro 20196565
+- PhononDB — https://phonondb.org
+- "Intelligent but Unanchored" — arXiv 2612.27911
+- 3DSC — Sommer, Willa, Schmalian et al., Sci. Data 10, 816 (2023) —
+  https://doi.org/10.1038/s41597-023-02721-y ; código
+  https://github.com/aimat-lab/3DSC
+- Géron, *Hands-On Machine Learning* — cap. 2 e 3 (livro do catálogo)
+- Russell & Norvig, *AIMA* — 13.5, 19.4, 21.5 (livro do catálogo)

@@ -153,3 +153,18 @@ missingness_mask, quality_tier, n_structures, split, family_holdout
 - MP: `materials-project.tar.gz` (38,7 MB) + `all.hdf5` (215 MB).
 - Alexandria: 30 parquets (~5 M linhas).
 - JARVIS: 84 mil configurações (parquets por elemento).
+
+## Fontes
+
+- SuperCon (NIMS) — https://doi.org/10.48505/nims.3739
+- 3DSC_MP / 3DSC_ICSD — https://doi.org/10.6084/m9.figshare.c.6914407.v1
+- Foundry/Stanev — https://doi.org/10.1038/s41524-018-0085-8
+- UCI (Hamidieh) — https://doi.org/10.24432/C53P47 ;
+  https://archive.ics.uci.edu/ml/datasets/Superconductivty+Data
+- Alexandria — https://alexandria.icams.rub.de
+- OQMD — https://oqmd.org/download
+- JARVIS-DFT 3D — https://doi.org/10.6084/m9.figshare.6815699.v11
+- Matbench phonons — https://matbench.materialsproject.org
+- AFLOW Debye — https://aflow.org
+- OSC / C2DB — https://cmr.fysik.dtu.dk/c2db/c2db.html
+- Coleta: `scripts/fetch_samples.py` (+ `fix_samples*.py`)

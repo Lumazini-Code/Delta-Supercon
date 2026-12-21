@@ -216,3 +216,18 @@ uv run --with pandas --with pyarrow --with pymatgen python scripts/build_dataset
 
 Log JSON Lines em `logs/build_dataset-<utc>.jsonl` (~150 s, 18 etapas com
 início/fim e heartbeat).
+
+## Fontes
+
+- SuperCon (NIMS) — https://doi.org/10.48505/nims.3739
+- 3DSC_MP — https://doi.org/10.6084/m9.figshare.c.6914407.v1
+- JARVIS-DFT 3D — https://doi.org/10.6084/m9.figshare.6815699.v11
+- Materials Project API — https://api.materialsproject.org
+- AFLOW — https://aflow.org
+- Alexandria — https://alexandria.icams.rub.de
+- Foundry/Stanev SuperCon limpo — Stanev et al., npj Comput. Mater. 4, 29
+  (2018) — https://doi.org/10.1038/s41524-018-0085-8
+- Regra de Tc (média se σ < 5 K, senão exclui) — Stanev et al. (2018), acima
+- Estrutura do pipeline e gate — `DATASETS.md` §5.5 e §5.6
+- Armadilhas de API do MP — observadas em `scripts/fetch_mp.py` e
+  `logs/fetch_mp-*.jsonl`

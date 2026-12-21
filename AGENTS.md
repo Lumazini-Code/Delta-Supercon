@@ -32,6 +32,19 @@ internet (`web_search`), memória de longo prazo, outras fontes confiáveis — 
 se ainda restar dúvida, perguntar ao usuário. Não preencher lacuna com suposição
 apresentada como fato.
 
+## Fontes obrigatórias
+
+**Todo número, fato ou decisão técnica anotado nos markdowns precisa da fonte
+junto** — URL, DOI, arXiv ou livro+capítulo. Sem fonte, o número não entra.
+
+- Em tabela: coluna `Fonte` ou link na própria célula.
+- Em texto: `(Autor, veículo, ano — URL)` na mesma linha ou na seção de fontes
+  do documento.
+- Número que não foi confirmado na fonte vai marcado como "não confirmado".
+- Cada documento (`DATASETS.md`, `PROJECT.md`, `docs/*.md`, `data/raw/RAW.md`,
+  `data/samples/SAMPLES.md`) termina com uma seção `## Fontes` com os links.
+- Ao atualizar um documento, conferir se a fonte nova entrou na seção.
+
 ## Convenções de código
 
 - Comentários e docstrings explicam o motivo técnico e o comportamento, nunca o
@@ -46,6 +59,9 @@ apresentada como fato.
 - `DATASETS.md` — levantamento das fontes e regras de curadoria.
 - `docs/PIPELINE.md` — o que `scripts/build_dataset.py` faz, as armadilhas já
   encontradas e os métodos discutidos que ainda não foram escritos.
+- `docs/ARCHITECTURE.md` — estudo de arquitetura do modelo: o que os dados
+  permitem hoje, auto-supervisionado vs pré-treino supervisionado, arquiteturas
+  candidatas, parâmetros, alvos da loss e decisões em aberto.
 - `data/processed/` é derivado e ignorado pelo Git; versiona-se só a evidência
   (`audit.json`, card `README.md` e `sample.jsonl`).
 

@@ -140,3 +140,18 @@ Baixado: `data/raw/mp/summary_sample.jsonl` (2.000 materiais) e
    vir da API do MP.
 6. **Faltando**: SuperCon orgânico (não publicado), 102 phonons, 29 shards da
    Alexandria, JARVIS completo, MP/OQMD completos.
+
+## Fontes
+
+- JARVIS-DFT 3D — https://doi.org/10.6084/m9.figshare.6815699.v11
+- SuperCon (NIMS) — https://doi.org/10.48505/nims.3739
+- 3DSC_MP — https://doi.org/10.6084/m9.figshare.c.6914407.v1
+- Materials Project — https://materialsproject.org ; API
+  https://api.materialsproject.org
+- OQMD — https://oqmd.org/download
+- AFLOW — https://aflow.org
+- Alexandria — https://alexandria.icams.rub.de
+- Foundry/Stanev — https://doi.org/10.1038/s41524-018-0085-8
+- Matbench phonons — https://matbench.materialsproject.org
+- OSC / C2DB — https://cmr.fysik.dtu.dk/c2db/c2db.html
+- Hash e versão de cada arquivo baixado: `data/raw/MANIFEST.json`
