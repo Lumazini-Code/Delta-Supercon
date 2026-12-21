@@ -666,12 +666,15 @@ def dedupe_structures(df):
                 else:
                     dropped += 1
 
+            # n_structures conta ESTRUTURAS distintas, nao linhas da fonte:
+            # linha sem CIF (SuperCon, Foundry) tem 0 estrutura, nao 1.
+            n_struct = sum(1 for _, st in reps if st is not None)
             for ridx, rst in reps:
                 keep_idx.append(ridx)
-            df.at[g.index[0], "n_structures"] = len(reps)
+                df.at[ridx, "n_structures"] = n_struct
 
     out = df.loc[sorted(set(keep_idx))].copy()
-    out["n_structures"] = out["n_structures"].fillna(1).astype(int)
+    out["n_structures"] = out["n_structures"].fillna(0).astype(int)
     log.info(
         "dedupe estrutural concluido",
         extra=ctx(before=len(df), after=len(out), merged=dropped, cif_parse_fail=parse_fail),
@@ -747,13 +750,21 @@ def merge_across_sources(df):
             row = g.loc[best].copy()
             others = sorted(set(g.loc[g.index != best, "source"].astype(str)))
             row["also_in"] = ",".join(others)
-            row["n_structures"] = int(pd.to_numeric(g["n_structures"], errors="coerce").fillna(1).sum())
+            row["n_structures"] = int(pd.to_numeric(g["n_structures"], errors="coerce").fillna(0).sum())
             # Tc de outras fontes entra como medicao adicional
             tc_vals = pd.to_numeric(g["Tc_K"], errors="coerce").dropna()
             if len(tc_vals) > 1:
                 row["Tc_K"] = float(tc_vals.mean())
                 row["Tc_std"] = float(tc_vals.std(ddof=0))
                 row["n_measurements"] = int(len(tc_vals))
+            # label_state depende de Tc_K, que acabou de mudar: recalcula.
+            tc = row.get("Tc_K")
+            if pd.notna(tc) and tc > 0:
+                row["label_state"] = "superconductor"
+            elif pd.notna(row.get("Tc_censoring_L")) and row["Tc_censoring_L"] > 0:
+                row["label_state"] = "confirmed_non_sc"
+            else:
+                row["label_state"] = "unidentified"
             df.loc[best] = row
             keep.append(best)
             merged += 1
@@ -872,7 +883,17 @@ def join_properties(df, use_jarvis):
         for dst_col in mapping.values():
             suffixed = dst_col + "__" + tag
             if suffixed in base.columns:
-                base[dst_col] = base[dst_col].where(base[dst_col].notna(), base[suffixed])
+                incoming = base[suffixed]
+                # proveniencia por propriedade: so registra a fonte quando ela
+                # de fato preencheu um valor que estava vazio.
+                filled_now = base[dst_col].isna() & incoming.notna()
+                if filled_now.any():
+                    cur = base["prop_sources"].fillna("")
+                    add = dst_col + ":" + tag
+                    base.loc[filled_now, "prop_sources"] = np.where(
+                        cur[filled_now].str.len() > 0, cur[filled_now] + ";" + add, add
+                    )
+                base[dst_col] = base[dst_col].where(base[dst_col].notna(), incoming)
                 base = base.drop(columns=[suffixed])
             if dst_col in NUMERIC_PROPS:
                 base[dst_col] = pd.to_numeric(base[dst_col], errors="coerce")
@@ -1231,11 +1252,17 @@ def main():
     with Stage("dedupe"):
         df = dedupe_structures(df)
 
+    # resolve_labels roda ANTES do merge entre fontes: a regra de Stanev
+    # (media se sigma < 5 K, senao exclui) precisa ver as varias medicoes da
+    # mesma formula. Depois do merge ja existe uma linha por formula e a
+    # regra virava no-op (n_meas sempre 1).
+    with Stage("rotulos"):
+        df = resolve_labels(df)
+
     with Stage("merge entre fontes"):
         df = merge_across_sources(df)
 
-    with Stage("rotulos"):
-        df = resolve_labels(df)
+    with Stage("pressao"):
         df = resolve_pressure(df)
 
     with Stage("propriedades"):
@@ -1252,7 +1279,6 @@ def main():
             make_material_id("material", r["formula_reduced"], None) for _, r in df.iterrows()
         ]
         df["missingness_mask"] = [missingness_mask(r) for r in df.to_dict(orient="records")]
-        df["also_in"] = ""
 
     with Stage("gate"):
         audit = run_gate(df, audit)

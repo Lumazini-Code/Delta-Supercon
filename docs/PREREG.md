@@ -1,0 +1,223 @@
+# PREREG — pré-registro do experimento de arquitetura
+
+**Versão:** 1.0
+**Data:** 2026-12-21
+**Status:** congelado antes do primeiro treino
+**Commit do repositório:** `90eeace1722c6e3d621f2fcabd4cfb41eafcc0d9f324c3feecec349f8f24fe7d`
+**Dataset:** `data/processed/canonical.parquet`
+  sha256 `d65a046e1ef1e34cc1053faa1870a6544f83af463ab234eeebfe03b18228eb2c`
+**Auditoria:** `data/processed/audit.json`
+  sha256 `a75cee74812b0b92cbebad3624e5bdbe839f872e734adf5641cdc64b1d44f5b8`
+
+Este arquivo é o protocolo escrito **antes** de rodar o primeiro treino. Tudo o
+que está aqui é confirmatório; qualquer análise fora daqui é exploratória e
+será marcada como tal no relato. Mudanças depois do congelamento vão para a
+seção "Desvios", com data e motivo.
+
+## 1. Pergunta e hipóteses
+
+**Pergunta primária:** qual encoder de estrutura prevê melhor Tc — um CGCNN
+treinado do zero ou um MACE-MP-0 congelado — nas mesmas cabeças e nos mesmos
+splits?
+
+**H1 (primária).** O MACE-MP-0 congelado tem MAPE menor em `log(Tc)` que o
+CGCNN do zero no conjunto de teste com estrutura.
+
+**H2 (secundária).** O MACE-MP-0 congelado tem PR-AUC maior na detecção de
+alta-Tc (Tc ≥ 77 K) no teste não-holdout.
+
+**H3 (secundária).** O MACE-MP-0 congelado generaliza melhor para a família
+escondida (`heavy_fermion`), medida por MAPE em `log(Tc)`.
+
+**H4 (nula, a que se quer rejeitar).** Os dois encoders empatam; a diferença
+observada é ruído.
+
+**Exploratório (não confirmatório):** análise do espaço latente, UMAP,
+clusterização, perfil físico previsto com o marcador ligado, pergunta inversa.
+Nada disso entra no critério de sucesso.
+
+## 2. Dados
+
+Estado congelado do dataset (execução de 2026-12-21, `audit.json`):
+
+| | total | train | val | test |
+|---|---|---|---|---|
+| linhas | 18.470 | 13.847 | 1.730 | 2.893 |
+| com Tc | 15.905 | 11.940 | 1.512 | 2.453 |
+| com estrutura (CIF) | 5.759 | 4.288 | 524 | 947 |
+| superconductor | 14.069 | 10.613 | 1.352 | 2.104 |
+| confirmed_non_sc | 1.495 | 1.078 | 126 | 291 |
+| unidentified | 2.906 | 2.156 | 252 | 498 |
+
+Famílias no teste: `heavy_fermion` 1.163 (toda a família, holdout),
+`other` 748, `cuprate` 674, `ferrite` 178, `oxide` 73, `carbon` 30,
+`chevrel` 27.
+
+**Subconjunto da comparação de encoders:** as 947 linhas de teste com
+estrutura (todas têm Tc). Delas, 429 são `heavy_fermion` (holdout) e 518 são
+das demais famílias.
+
+**Alta-Tc (Tc ≥ 77 K) no teste:** 155 positivos, todos fora do holdout
+(`heavy_fermion` tem 0). O teste não-holdout tem 1.730 linhas e 1.325
+supercondutores.
+
+**Splits:** gerados por `scripts/build_dataset.py` com `--seed 42`,
+estratificados por família e por material, com `heavy_fermion` inteira no
+teste. O split é determinístico dado o dataset e a seed, mas **ainda não está
+congelado em arquivo** — ver §7 (pré-requisitos).
+
+**Proibições de entrada (herdadas do PROJECT.md §2):** nenhuma consequência da
+supercondução (gap supercondutor, Meissner, Hc1/Hc2, queda de resistividade);
+nenhum derivado de composição na torre de física; `Tc_supercon` do JARVIS não
+é rótulo.
+
+## 3. Modelos comparados
+
+Os dois encoders recebem a **mesma** estrutura (CIF) e as **mesmas** cabeças.
+Só o encoder muda.
+
+| | A. CGCNN do zero | C. MACE-MP-0 congelado |
+|---|---|---|
+| encoder | CGCNN, `atom_fea_len=64`, `n_conv=3`, `h_fea_len=128` | MACE-MP-0, pesos congelados |
+| treino do encoder | do zero, no split de treino | nenhum (congelado) |
+| cabeças | idênticas nos dois | idênticas nos dois |
+
+**Cabeças (iguais nos dois):**
+
+- **Tc**: `log(Tc)` com loss censurada `−log Φ((log L − μ)/σ)` para
+  `confirmed_non_sc`, `L` por amostra (`Tc_censoring_L`). `unidentified`
+  não entra na loss de Tc. Nunca Tc = 0.
+- **Alta-Tc**: binária, Tc ≥ 77 K.
+- **Auxiliares DFT**: `band_gap`, `e_above_hull`, `formation_energy`,
+  `debye_T`, `bulk_modulus`, `shear_modulus`, `eps_static`, `magmom`,
+  cada uma com NLL gaussiana heteroscedástica (piso em σ, clipping de log σ).
+- **Classificação**: `label_state` (3 classes), com peso por família.
+
+**Pesos entre tarefas:** incerteza de Kendall & Gal
+(`Σ (1/2σ²)L_task + log σ`).
+
+**Ensemble:** 5 modelos por encoder (sementes diferentes), para incerteza
+epistêmica.
+
+**Não entra nesta comparação:** o two-tower contrastivo (torre de física vazia:
+`lambda`, `omega_log`, `DOS_EF` 100% ausentes), a classificação por faixa de
+Tc como alvo principal (decidido em `docs/ARCHITECTURE.md` §8), e SSL como
+fase principal.
+
+## 4. Métrica primária e critério de sucesso
+
+**Métrica primária:** MAPE em `log(Tc)` no subconjunto de teste com estrutura
+(n = 947), calculada só nas linhas com Tc observado (não censurado).
+
+**Critério de sucesso (declarado antes):** o encoder vencedor é o que tiver
+MAPE menor na métrica primária, **e** a diferença tem de ter intervalo de
+confiança de 95% (bootstrap pareado, 10.000 reamostragens, mesma seed) que
+exclui zero. Se o IC incluir zero, o resultado é **empate** — e o relato diz
+empate, não "tendência".
+
+**Métricas secundárias (reportadas, não usadas para escolher):**
+
+- PR-AUC de alta-Tc (Tc ≥ 77 K) no teste não-holdout (n = 1.730, 155
+  positivos).
+- MAPE em `log(Tc)` na família holdout `heavy_fermion` (n = 429 com
+  estrutura).
+- Precisão@K e recall@K por família (K = 10, 50, 100).
+- Cobertura calibrada dos intervalos e ECE.
+- MAE em K (para comparar com o baseline de composição, que está em K).
+
+**Métrica de desempate:** se a métrica primária empatar, decide o PR-AUC de
+alta-Tc; se ainda empatar, decide o MAPE na família holdout.
+
+## 5. Baselines obrigatórios
+
+Todos nos mesmos splits, com os mesmos dados de teste:
+
+1. **Só-composição** (fração elementar): o controle que a torre de física
+   precisa superar. O gate já reporta MAE 16,686 K no teste (n = 2.453); o
+   MAPE em `log(Tc)` desse baseline **ainda não foi calculado** — ver §7.
+2. **Tabular GBM** sobre os escalares DFT esparsos (sem estrutura).
+3. **Allen–Dynes** com μ* = 0,10 e 0,13 — **não calculável** hoje:
+   `lambda` e `omega_log` estão 100% ausentes. O gate registra
+   `"nao calculavel"` em vez de inventar número. Se λ/ω_log forem obtidos
+   depois, este baseline entra.
+4. **Maioria por família** (para a classificação de alta-Tc): baseline trivial
+   que qualquer modelo tem de bater.
+
+## 6. Plano de análise estatística
+
+- **Teste de permutação:** embaralhar os rótulos de Tc, repetir o pipeline
+  inteiro (mesmos splits, mesmas cabeças), 100 permutações. A métrica tem de
+  cair para o nível do acaso. Se não cair, há vazamento e o experimento para.
+- **Bootstrap pareado** para o IC 95% da diferença entre encoders.
+- **Correção de múltiplas comparações:** as 3 hipóteses secundárias são
+  corrigidas por Benjamini–Hochberg (FDR 5%). A hipótese primária não é
+  corrigida (é uma só, pré-declarada).
+- **Ablação de missingness:** trocar o padrão de ausência das propriedades
+  DFT e medir quanto o score muda. Se mudar muito, o atalho é o missingness.
+- **Regime esparso vs completo:** métrica separada para o subconjunto com todas
+  as propriedades presentes e para o esparso.
+- **FDR na lista de candidatos:** se o modelo for usado para ranquear
+  candidatos, o controle de FDR (AuditMatML ou equivalente) é obrigatório antes
+  de chamar qualquer coisa de "descoberta" (`docs/VALIDATION.md` §1.2).
+
+## 7. Pré-requisitos (fazer antes do primeiro treino)
+
+- [ ] **Congelar o split em arquivo** (`data/processed/split.json` com
+      `material_id → split`) e commitar. Hoje o split é regerado a cada
+      execução com seed 42; a decisão 6 do `ARCHITECTURE.md` pede o arquivo.
+- [ ] **Calcular o MAPE em `log(Tc)` do baseline só-composição** (o gate só
+      tem MAE em K).
+- [ ] **Calcular o baseline "maioria por família"** para alta-Tc.
+- [ ] **Congelar este arquivo** com o hash do commit e do dataset (preencher
+      no topo) e não editar mais — mudanças vão para "Desvios".
+
+## 8. O que falsificaria a hipótese
+
+- **H1 falsificada:** CGCNN do zero tem MAPE menor, com IC 95% excluindo zero.
+- **H1 não sustentada:** IC 95% da diferença inclui zero (empate).
+- **H2 falsificada:** PR-AUC de alta-Tc do CGCNN é maior.
+- **H3 falsificada:** MAPE na família holdout do CGCNN é menor.
+- **Sinal de vazamento:** teste de permutação não cai ao acaso, ou o modelo
+  reconstrói a fórmula a partir do embedding da torre de física (probe de
+  composição), ou os melhores candidatos são variações químicas triviais dos
+  positivos.
+- **Sinal de atalho de missingness:** a ablação muda o score em mais de X
+  (limiar a declarar antes de rodar; hoje não há número — é uma decisão em
+  aberto).
+
+## 9. Desvios
+
+Preencher somente depois do congelamento. Cada linha: data, o que mudou, por
+quê, e se o resultado foi afetado.
+
+| data | desvio | motivo | afeta o resultado? |
+|---|---|---|---|
+| | | | |
+
+## 10. Reprodutibilidade
+
+- Código: commit `90eeace` (este arquivo entra no commit seguinte).
+- Dataset: `canonical.parquet` sha256 `d65a046e…`.
+- Seed: 42 (split), sementes do ensemble a declarar por modelo.
+- Ambiente: `uv run --with pandas --with pyarrow --with pymatgen` (versões no
+  lockfile a criar).
+- Hardware: Kaggle (GPU/TPU) para treino; local para auditoria.
+- Logs: JSON Lines em `logs/` com heartbeat e contadores (regra do AGENTS.md).
+
+## Fontes
+
+- Pré-registro / registered reports — FORS Guide 09,
+  https://doi.org/10.24449/FG-2020-00009
+- Center for Open Science, distinção confirmatório vs exploratório —
+  https://www.cos.io/initiatives/prereg
+- OSF Registrations & Preregistrations —
+  https://help.osf.io/article/330-welcome-to-registrations
+- NeurIPS Paper Checklist — https://neurips.cc/public/guides/PaperChecklist
+- Géron, *Hands-On Machine Learning* — cap. 2 (test set posto de lado, data
+  snooping), cap. 3 (precisão/recall e ponto de operação).
+- Russell & Norvig, *AIMA* — 19.4.1 (seleção de modelo contra validação
+  held-out), 19.4.2 (maximizar utilidade, não acurácia).
+- AuditMatML (controle de FDR) — https://arxiv.org/abs/2612.20220
+- Decisões de arquitetura e alvos: `docs/ARCHITECTURE.md` §8.
+- Checklist de validação: `docs/VALIDATION.md` §6.
+- Números do dataset: `data/processed/audit.json` (execução de 2026-12-21).

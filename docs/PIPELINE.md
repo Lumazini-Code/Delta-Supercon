@@ -192,6 +192,47 @@ Em ordem de impacto no plano do `PROJECT.md`.
   fontes) — hoje o tier mede completude de propriedades, não qualidade de
   cálculo.
 
+## 3.9 Execução em escala no Hugging Face (2026-12-21)
+
+O dataset real não passa pela máquina local: cada fonte é ingerida por um
+**HF Job** que baixa da origem, normaliza e escreve as partes no repo
+`Lumazini-Code/delta-supercon` via API. A consolidação é outro Job.
+
+- `scripts/job_ingest.py` — uma fonte por Job (`--source`), partes de 20 mil
+  linhas em `parts/<fonte>/part-NNNN.parquet`.
+- `scripts/job_consolidate.py` — lê as partes, deduplica por fórmula, resolve
+  rótulo, gera splits e gate, publica `canonical.parquet` + `audit.json` +
+  `sample.jsonl` + card.
+
+**Armadilhas do HF Jobs** (todas custaram uma execução):
+
+- `/data` é reservado para artefatos do Job; monte o volume em outro caminho.
+- Volumes de dataset/model/space são **read-only**; a escrita no repo tem de ser
+  por `upload_file` (o Job fala direto com o Hub).
+- Upload de arquivo único grande (77 MB) **estagna sem erro**; fatiar em partes
+  de 20 mil linhas resolve.
+- `--verbose` tem de vir antes do subcomando no argparse.
+
+**Resultado da execução** (9 fontes, 1.539.839 linhas brutas):
+
+| fonte | linhas brutas | linhas após dedupe |
+|---|---|---|
+| oqmd_toolkit | 1.021.320 | 450.468 |
+| jarvis_dft | 187.804 | 65.321 |
+| mp_toolkit | 133.420 | 44.656 |
+| 3dsc_icsd | 86.490 | 56 |
+| supercon_mdr | 55.492 | 2.179 |
+| foundry_superconductivity | 32.812 | 10.018 |
+| 3dsc_mp | 11.546 | 3.541 |
+| aflow_debye | 9.792 | 22 |
+| matbench_phonons | 1.163 | — |
+
+Total consolidado: **576.261 materiais únicos**, 18.077 com Tc (média 20,0 K,
+máx 294 K), gate 4/4. Preenchimento: `e_above_hull` 97,6%,
+`formation_energy` 97,3%, `structure_cif` 100%, `spacegroup` 100%,
+`band_gap` 12,0%, `magmom` 11,2%, `bulk_modulus` 3,6%.
+`lambda`, `omega_log`, `DOS_EF`, `phonon_freq`, `debye_T`: 100% ausentes.
+
 ## 4. Estado medido da última execução
 
 ```

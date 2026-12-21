@@ -12,6 +12,9 @@ data/processed/*
 !data/processed/README.md
 !data/processed/sample.jsonl
 
+# Área de trabalho local do pipeline (partes e caches; o dataset vive no Hub)
+data/hub/
+
 # Logs de execução
 logs/
 

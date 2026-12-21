@@ -1,0 +1,584 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "pandas",
+#   "pyarrow",
+#   "pymatgen",
+#   "huggingface_hub",
+#   "h5py",
+# ]
+# ///
+"""Ingestao de uma fonte para o dataset canonico, rodando no HF Jobs.
+
+Baixa a fonte original direto na infraestrutura do Hub, normaliza para o
+esquema canonico e grava as partes em /data/parts/<fonte>/ (volume montado no
+repo do dataset). Nenhum byte passa pela maquina do usuario.
+
+Uso (dentro do Job):
+    python job_ingest.py --source supercon --out /data
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import logging
+import re
+import sys
+import tarfile
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+UA = {"User-Agent": "delta-supercon/0.1 (dataset build)"}
+CHUNK_ROWS = 20000
+
+PROPERTIES = [
+    "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
+    "formation_energy", "bulk_modulus", "shear_modulus", "eps_static",
+    "magmom", "phonon_freq", "spacegroup", "structure_cif",
+]
+NUMERIC_PROPS = {
+    "band_gap", "e_above_hull", "debye_T", "formation_energy", "bulk_modulus",
+    "shear_modulus", "eps_static", "magmom", "DOS_EF", "lambda", "omega_log",
+    "phonon_freq",
+}
+CANONICAL_COLUMNS = [
+    "material_id", "source", "source_version", "source_hash", "formula_reduced",
+    "spacegroup", "structure_cif", "family", "label_state", "Tc_K", "Tc_std",
+    "n_measurements", "Tc_censoring_L", "pressure_GPa", "pressure_state",
+    "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
+    "missingness_mask", "quality_tier", "tc_flags", "n_structures", "split",
+    "family_holdout", "also_in", "formation_energy", "bulk_modulus",
+    "shear_modulus", "eps_static", "magmom", "phonon_freq", "prop_sources",
+]
+SC_CLASS_MAP = {
+    "Cuprate": "cuprate", "Ferrite": "ferrite", "Heavy_fermion": "heavy_fermion",
+    "Heavy_fermionChevrel": "heavy_fermion", "OxideHeavy_fermion": "heavy_fermion",
+    "Chevrel": "chevrel", "Carbon": "carbon", "Oxide": "oxide", "Other": "other",
+}
+HEAVY_FERMION_ELEMS = {"Ce", "Yb", "U", "Np", "Pu", "Pr", "Tm", "Sm", "Ho", "Er"}
+_ELEM_RE = re.compile(r"([A-Z][a-z]?)([0-9]*\.?[0-9]*)")
+_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z])[xX](?![a-z])")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    stream=sys.stderr,
+)
+log = logging.getLogger("job")
+
+
+def reduce_formula(formula):
+    if not isinstance(formula, str):
+        return None
+    f = formula.strip()
+    if not f or _PLACEHOLDER_RE.search(f):
+        return None
+    try:
+        from pymatgen.core import Composition
+        comp = Composition(f)
+        if not comp or any(a <= 0 for a in comp.values()):
+            return None
+        if "X" in {str(e.symbol) for e in comp.elements}:
+            return None
+        return comp.reduced_formula
+    except Exception:
+        return None
+
+
+def formula_elements(reduced):
+    return {m.group(1) for m in _ELEM_RE.finditer(reduced)}
+
+
+def infer_family(reduced):
+    elems = formula_elements(reduced)
+    if "Mo" in elems and ({"S", "Se", "Te"} & elems):
+        return "chevrel"
+    if "Cu" in elems and "O" in elems:
+        return "cuprate"
+    if "Fe" in elems and ({"As", "Se"} & elems):
+        return "ferrite"
+    if elems & HEAVY_FERMION_ELEMS:
+        return "heavy_fermion"
+    if "C" in elems and not ({"O"} & elems) and len(elems) <= 3:
+        return "carbon"
+    if "O" in elems:
+        return "oxide"
+    return "other"
+
+
+def empty_frame(n):
+    df = pd.DataFrame(index=range(n))
+    numeric = NUMERIC_PROPS | {
+        "Tc_K", "Tc_std", "Tc_censoring_L", "pressure_GPa", "n_measurements",
+        "n_structures", "missingness_mask",
+    }
+    for c in CANONICAL_COLUMNS:
+        df[c] = np.nan if c in numeric else ""
+    df["family_holdout"] = False
+    return df
+
+
+def finalize_part(df, source, version, sha):
+    df = df.copy()
+    df["source"] = source
+    df["source_version"] = version
+    df["source_hash"] = sha
+    df["formula_reduced"] = df["formula_reduced"].astype(str)
+    df = df[df["formula_reduced"].str.len() > 0].copy()
+    df = df[df["formula_reduced"] != "nan"].copy()
+
+    hint = df["family"].astype(str)
+    df["family"] = np.where(
+        hint.isin(set(SC_CLASS_MAP.values())), hint,
+        df["formula_reduced"].map(infer_family),
+    )
+
+    tc = pd.to_numeric(df["Tc_K"], errors="coerce")
+    L = pd.to_numeric(df["Tc_censoring_L"], errors="coerce")
+    df["Tc_K"] = tc
+    df["Tc_censoring_L"] = L
+    df["label_state"] = np.where(
+        tc.notna() & (tc > 0), "superconductor",
+        np.where(L.notna() & (L > 0), "confirmed_non_sc", "unidentified"),
+    )
+    df["n_measurements"] = df["n_measurements"].fillna(0).astype(int)
+    df["Tc_std"] = pd.to_numeric(df["Tc_std"], errors="coerce").fillna(0.0)
+
+    p = pd.to_numeric(df["pressure_GPa"], errors="coerce")
+    df["pressure_GPa"] = p
+    df["pressure_state"] = np.where(
+        p.notna() & (p > 0), "measured",
+        np.where(df["label_state"] == "superconductor", "ambient", "absent"),
+    )
+
+    has_struct = df["structure_cif"].astype(str).str.len() > 0
+    df["n_structures"] = np.where(has_struct, 1, 0)
+
+    df["material_id"] = [
+        hashlib.sha1((source + "|" + f).encode()).hexdigest()[:16]
+        for f in df["formula_reduced"]
+    ]
+
+    def mask(row):
+        m = 0
+        for i, prop in enumerate(PROPERTIES):
+            v = row.get(prop)
+            if v is None:
+                continue
+            if isinstance(v, float) and np.isnan(v):
+                continue
+            if isinstance(v, str) and not v.strip():
+                continue
+            m |= 1 << i
+        return m
+
+    df["missingness_mask"] = [mask(r) for r in df.to_dict(orient="records")]
+
+    def tier(row):
+        hs = isinstance(row.get("structure_cif"), str) and bool(row["structure_cif"].strip())
+        n = sum(1 for p_ in ("band_gap", "e_above_hull", "debye_T",
+                             "formation_energy", "bulk_modulus")
+                if pd.notna(row.get(p_)))
+        if hs and n >= 3:
+            return "A"
+        if hs:
+            return "B"
+        if n >= 1:
+            return "C"
+        return "D"
+
+    df["quality_tier"] = [tier(r) for r in df.to_dict(orient="records")]
+    df["tc_flags"] = ""
+    df["split"] = ""
+    df["also_in"] = ""
+    df["prop_sources"] = ""
+    df["family_holdout"] = False
+
+    for c in CANONICAL_COLUMNS:
+        if c not in df.columns:
+            df[c] = np.nan if c in NUMERIC_PROPS else ""
+    return df[CANONICAL_COLUMNS]
+
+
+def download(url, dest):
+    dest = Path(dest)
+    if dest.exists() and dest.stat().st_size > 0:
+        log.info("cache hit %s (%d bytes)", dest.name, dest.stat().st_size)
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    log.info("baixando %s", url)
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=1800) as r, dest.open("wb") as f:
+        total = 0
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            f.write(b)
+            total += len(b)
+    log.info("baixado %s (%d bytes)", dest.name, total)
+    return dest
+
+
+def sha_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+# --------------------------------------------------------------------------
+# Fontes
+# --------------------------------------------------------------------------
+
+SUPERCON_URL = "https://mdr.nims.go.jp/filesets/2347b413-9c15-43b7-90e6-41fe9243b1a5/download"
+D3SC_MP_URL = "https://ndownloader.figshare.com/files/43042882"
+D3SC_ICSD_URL = "https://ndownloader.figshare.com/files/43042909"
+JARVIS_URL = "https://ndownloader.figshare.com/files/64391379"
+
+
+def src_supercon(cache):
+    p = download(SUPERCON_URL, cache / "supercon.txt")
+    sha = sha_of(p)
+    df = pd.read_csv(p, sep="\t", low_memory=False, skiprows=[1])
+    log.info("supercon linhas=%d", len(df))
+
+    out = empty_frame(len(df))
+    out["formula_reduced"] = df["chemical formula"].map(reduce_formula)
+    out["spacegroup"] = df["space group"].astype("string").fillna("")
+
+    def to_k(s, unit):
+        v = pd.to_numeric(s, errors="coerce")
+        u = unit.astype(str).str.strip().str.lower()
+        return pd.Series(np.where(u.str.startswith("mk"), v / 1000.0, v), index=s.index)
+
+    tc = pd.Series(np.nan, index=df.index)
+    for c in ["Tc (of this sample) recommended", "transition temperature (R = 0)",
+              "transition temperature (mid point)"]:
+        cand = to_k(df[c], df["unit of Tc"])
+        tc = tc.where(tc.notna(), cand)
+    out["Tc_K"] = tc
+    out["Tc_censoring_L"] = pd.to_numeric(
+        df["lowest temperature for measurement (not superconducting)"], errors="coerce")
+    out["pressure_GPa"] = pd.to_numeric(df["maximum pressure applied"], errors="coerce")
+    return finalize_part(out, "supercon_mdr", "2024-03-22", sha)
+
+
+def src_3dsc(cache):
+    p = download(D3SC_MP_URL, cache / "3DSC_MP.tar.gz")
+    sha = sha_of(p)
+    with tarfile.open(p) as tf:
+        members = [m for m in tf.getmembers() if not Path(m.name).name.startswith("._")]
+        csv_m = next(m for m in members if m.name.endswith("3DSC_MP.csv"))
+        raw = tf.extractfile(csv_m).read().decode("utf-8", "replace")
+        cif_index = {}
+        for m in members:
+            if m.name.endswith(".cif"):
+                cif_index[Path(m.name).name] = tf.extractfile(m).read().decode("utf-8", "replace")
+    log.info("3dsc cifs=%d", len(cif_index))
+
+    lines = [l for l in raw.splitlines() if not l.startswith("#")]
+    df = pd.read_csv(io.StringIO("\n".join(lines)), low_memory=False)
+
+    out = empty_frame(len(df))
+    out["formula_reduced"] = df["formula_sc"].map(reduce_formula)
+    out["spacegroup"] = df["spacegroup_2"].astype("string").fillna("")
+    out["Tc_K"] = pd.to_numeric(df["tc"], errors="coerce")
+    out["family"] = df["sc_class"].map(SC_CLASS_MAP).fillna("")
+    out["e_above_hull"] = pd.to_numeric(df["e_above_hull_2"], errors="coerce")
+    out["band_gap"] = pd.to_numeric(df["band_gap_2"], errors="coerce")
+    out["structure_cif"] = [cif_index.get(Path(str(r)).name, "") for r in df["cif"]]
+    return finalize_part(out, "3dsc_mp", "2023-06", sha)
+
+
+def src_3dsc_icsd(cache):
+    """3DSC_ICSD: so rotulo (formula, Tc, id ICSD), sem estrutura."""
+    p = download(D3SC_ICSD_URL, cache / "3DSC_ICSD.csv")
+    sha = sha_of(p)
+    df = pd.read_csv(p, skiprows=1)
+    log.info("3dsc_icsd linhas=%d", len(df))
+    out = empty_frame(len(df))
+    out["formula_reduced"] = df["formula_sc"].map(reduce_formula)
+    out["Tc_K"] = pd.to_numeric(df["tc"], errors="coerce")
+    return finalize_part(out, "3dsc_icsd", "2023-06", sha)
+
+
+def src_jarvis(cache):
+    p = download(JARVIS_URL, cache / "jdft_3d.json.zip")
+    sha = sha_of(p)
+    import zipfile
+    with zipfile.ZipFile(p) as z:
+        name = next(n for n in z.namelist() if n.endswith(".json"))
+        data = json.loads(z.read(name))
+    log.info("jarvis registros=%d", len(data))
+
+    from pymatgen.core import Lattice, Structure
+
+    rows = []
+    for rec in data:
+        red = reduce_formula(rec.get("formula"))
+        if not red:
+            continue
+        cif = ""
+        atoms = rec.get("atoms") or {}
+        try:
+            st = Structure(Lattice(atoms["lattice_mat"]), atoms["elements"],
+                           atoms["coords"], coords_are_cartesian=True)
+            cif = st.to(fmt="cif")
+        except Exception:
+            cif = ""
+        rows.append({
+            "formula_reduced": red,
+            "spacegroup": str(rec.get("spg_number") or ""),
+            "structure_cif": cif,
+            "band_gap": rec.get("optb88vdw_bandgap"),
+            "e_above_hull": rec.get("ehull"),
+            "formation_energy": rec.get("formation_energy_peratom"),
+            "bulk_modulus": rec.get("bulk_modulus_kv"),
+            "shear_modulus": rec.get("shear_modulus_gv"),
+            "eps_static": rec.get("epsx"),
+            "magmom": rec.get("magmom_outcar"),
+        })
+    df = pd.DataFrame(rows)
+    for c in NUMERIC_PROPS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    out = empty_frame(len(df))
+    for c in df.columns:
+        out[c] = df[c].values
+    return finalize_part(out, "jarvis_dft", "jdft_3d-9-24-2025", sha)
+
+
+def src_aflow(cache):
+    from huggingface_hub import hf_hub_download
+    p = hf_hub_download("foundry-ml/dataset_debyet_aflow",
+                        "data/train-00000-of-00001.parquet", repo_type="dataset")
+    sha = sha_of(p)
+    df = pd.read_parquet(p)
+    out = empty_frame(len(df))
+    out["formula_reduced"] = df["formula"].map(reduce_formula)
+    out["debye_T"] = pd.to_numeric(df["target"], errors="coerce")
+    return finalize_part(out, "aflow_debye", "aflow-2024", sha)
+
+
+def src_foundry(cache):
+    from huggingface_hub import hf_hub_download
+    p = hf_hub_download("foundry-ml/superconductivity_v1-1",
+                        "data/train-00000-of-00001.parquet", repo_type="dataset")
+    sha = sha_of(p)
+    df = pd.read_parquet(p)
+    out = empty_frame(len(df))
+    out["formula_reduced"] = df["name"].map(reduce_formula)
+    out["Tc_K"] = pd.to_numeric(df["Tc"], errors="coerce")
+    return finalize_part(out, "foundry_superconductivity", "stanev-2018", sha)
+
+
+def src_mp_toolkit(cache):
+    from huggingface_hub import hf_hub_download
+    import h5py
+    from pymatgen.core import Lattice, Structure
+
+    p = hf_hub_download("materials-toolkits/materials-project",
+                        "materials-project.tar.gz", repo_type="dataset")
+    sha = sha_of(p)
+    work = cache / "mp"
+    work.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(p) as tf:
+        tf.extractall(work)
+
+    with h5py.File(work / "data.hdf5", "r") as f:
+        cell = f["data/cell"][:]
+        pos = f["data/pos"][:]
+        z = f["data/z"][:]
+        hull = f["data/energy_above_hull"][:]
+        epa = f["data/energy_pa"][:]
+        idx = f["indexing/num_atoms"][:]
+        ids = f["data/material_id"][:]
+
+    rows = []
+    for i in range(len(idx) - 1):
+        a, b = int(idx[i]), int(idx[i + 1])
+        try:
+            st = Structure(Lattice(cell[i]), z[a:b].tolist(), pos[a:b].tolist(),
+                           coords_are_cartesian=True)
+            cif = st.to(fmt="cif")
+            red = st.composition.reduced_formula
+        except Exception:
+            continue
+        rows.append({"formula_reduced": red, "structure_cif": cif,
+                     "e_above_hull": float(hull[i]),
+                     "formation_energy": float(epa[i])})
+    log.info("mp toolkit linhas=%d", len(rows))
+    df = pd.DataFrame(rows)
+    out = empty_frame(len(df))
+    for c in df.columns:
+        out[c] = df[c].values
+    return finalize_part(out, "mp_toolkit", "mp-toolkits", sha)
+
+
+def src_oqmd_toolkit(cache):
+    from huggingface_hub import hf_hub_download
+    import h5py
+    from pymatgen.core import Lattice, Structure
+
+    p = hf_hub_download("materials-toolkits/oqmd", "oqmd.tar.gz", repo_type="dataset")
+    sha = sha_of(p)
+    work = cache / "oqmd"
+    work.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(p) as tf:
+        tf.extractall(work)
+
+    with h5py.File(work / "data.hdf5", "r") as f:
+        cell = f["data/cell"][:]
+        pos = f["data/pos"][:]
+        z = f["data/z"][:]
+        hull = f["data/energy_above_hull"][:]
+        epa = f["data/energy_pa"][:]
+        idx = f["indexing/num_atoms"][:]
+
+    rows = []
+    n = len(idx) - 1
+    for i in range(n):
+        a, b = int(idx[i]), int(idx[i + 1])
+        try:
+            st = Structure(Lattice(cell[i]), z[a:b].tolist(), pos[a:b].tolist(),
+                           coords_are_cartesian=True)
+            cif = st.to(fmt="cif")
+            red = st.composition.reduced_formula
+        except Exception:
+            continue
+        rows.append({"formula_reduced": red, "structure_cif": cif,
+                     "e_above_hull": float(hull[i]),
+                     "formation_energy": float(epa[i])})
+        if i % 100000 == 0:
+            log.info("oqmd progresso %d/%d", i, n)
+    log.info("oqmd toolkit linhas=%d", len(rows))
+    df = pd.DataFrame(rows)
+    out = empty_frame(len(df))
+    for c in df.columns:
+        out[c] = df[c].values
+    return finalize_part(out, "oqmd_toolkit", "oqmd-toolkits", sha)
+
+
+def src_alexandria(cache):
+    from huggingface_hub import hf_hub_download
+    from pymatgen.core import Structure
+
+    frames = []
+    for i in range(30):
+        fn = "data/train-" + format(i, "05d") + "-of-00030.parquet"
+        try:
+            p = hf_hub_download("atom-int-team/alexandria", fn, repo_type="dataset")
+        except Exception as e:
+            log.error("shard %d falhou: %s", i, str(e)[:120])
+            continue
+        df = pd.read_parquet(p, columns=["formula", "e_above_hull", "band_gap", "structure"])
+        rows = []
+        for _, r in df.iterrows():
+            red = reduce_formula(r["formula"])
+            if not red:
+                continue
+            cif = ""
+            try:
+                st = Structure.from_dict(json.loads(r["structure"]))
+                cif = st.to(fmt="cif")
+            except Exception:
+                cif = ""
+            rows.append({"formula_reduced": red, "structure_cif": cif,
+                         "e_above_hull": r["e_above_hull"], "band_gap": r["band_gap"]})
+        frames.append(pd.DataFrame(rows))
+        log.info("alexandria shard %d linhas=%d", i, len(rows))
+        Path(p).unlink(missing_ok=True)
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    out = empty_frame(len(df))
+    for c in df.columns:
+        out[c] = df[c].values
+    return finalize_part(out, "alexandria", "sAlex-30shards", "streaming")
+
+
+SOURCES = {
+    "supercon": src_supercon,
+    "3dsc": src_3dsc,
+    "3dsc_icsd": src_3dsc_icsd,
+    "jarvis": src_jarvis,
+    "aflow": src_aflow,
+    "foundry": src_foundry,
+    "mp_toolkit": src_mp_toolkit,
+    "oqmd_toolkit": src_oqmd_toolkit,
+    "alexandria": src_alexandria,
+}
+
+
+def write_parts(df, source, out_root, repo):
+    """Grava as partes em disco local do Job e envia ao Hub via API.
+
+    Volumes de dataset sao montados read-only no Jobs, entao a escrita no repo
+    acontece por upload_file (o Job fala direto com o Hub, sem passar pela
+    maquina do usuario).
+    """
+    from huggingface_hub import HfApi
+
+    out_dir = Path(out_root) / "parts" / source
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("part-*.parquet"):
+        old.unlink()
+
+    api = HfApi()
+    n = len(df)
+    chunks = [df.iloc[i:i + CHUNK_ROWS] for i in range(0, n, CHUNK_ROWS)]
+    for i, chunk in enumerate(chunks):
+        p = out_dir / ("part-" + format(i, "04d") + ".parquet")
+        chunk.to_parquet(p, index=False, compression="zstd")
+        path_in_repo = "parts/" + source + "/" + p.name
+        for attempt in range(1, 4):
+            try:
+                api.upload_file(
+                    path_or_fileobj=str(p),
+                    path_in_repo=path_in_repo,
+                    repo_id=repo,
+                    repo_type="dataset",
+                    commit_message="ingest " + source + " " + p.name,
+                )
+                break
+            except Exception as e:
+                log.warning("upload falhou chunk=%d tentativa=%d err=%s", i, attempt, str(e)[:160])
+                if attempt == 3:
+                    raise
+                time.sleep(5 * attempt)
+        log.info("parte %s/%s linhas=%d bytes=%d enviada", source, p.name, len(chunk), p.stat().st_size)
+    log.info("fonte %s gravada: %d linhas em %d partes", source, n, len(chunks))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--source", required=True, choices=sorted(SOURCES))
+    ap.add_argument("--out", default="/tmp/work")
+    ap.add_argument("--cache", default="/tmp/cache")
+    ap.add_argument("--repo", default="Lumazini-Code/delta-supercon")
+    args = ap.parse_args()
+
+    t0 = time.monotonic()
+    cache = Path(args.cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    log.info("inicio source=%s out=%s", args.source, args.out)
+
+    df = SOURCES[args.source](cache)
+    if df.empty:
+        log.error("fonte vazia: %s", args.source)
+        return 1
+    write_parts(df, args.source, args.out, args.repo)
+    log.info("concluido source=%s linhas=%d em %.1fs", args.source, len(df), time.monotonic() - t0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
