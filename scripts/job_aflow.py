@@ -1,0 +1,393 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "pandas",
+#   "pyarrow",
+#   "pymatgen",
+#   "huggingface_hub",
+# ]
+# ///
+"""Ingere o AFLOWLIB completo no dataset canonico.
+
+Duas fontes de dados, usadas em sequencia:
+
+1. AFLUX (https://aflow.org/API/aflux/) devolve metadados em massa por
+   nspecies: compound, auid, aurl, spacegroup_relax, Pearson_symbol_relax,
+   Egap, energy_cell, energy_atom, density, volume_cell, geometry e species.
+   $paging(0,N) com N>0 devolve TODAS as entradas da consulta de uma vez
+   (nspecies(2) = 351.136 entradas, 62 MB); $paging(n) com n>0 pagina de 64 em
+   64. A API limita requisicoes: rajadas devolvem "DB Fail!null" ou
+   "Lux Fail", entao o script espera entre chamadas e tenta de novo.
+
+2. Cada entrada tem CIF pronto em
+   https://aflowlib.duke.edu/<aurl>/<compound>.<id>.cif
+   (o aurl vem como "aflowlib.duke.edu:AFLOWDATA/LIB2_WEB/CZn/60").
+
+O CIF e baixado por entrada. Como sao centenas de milhares, o script aceita
+--limit e --nspecies para rodar em partes, e --no-cif para ingerir so os
+metadados (rapido, sem estrutura).
+
+Uso (dentro do Job):
+    python job_aflow.py --nspecies 2 --limit 2000
+    python job_aflow.py --nspecies 2 --no-cif
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+REPO = "Lumazini-Code/delta-supercon"
+SOURCE = "aflow"
+VERSION = "aflowlib-2024"
+CHUNK_ROWS = 20000
+UA = {"User-Agent": "delta-supercon/0.1 (aflow ingest)"}
+
+AFLUX = "https://aflow.org/API/aflux/"
+CIF_BASE = "https://aflowlib.duke.edu/"
+
+# campos pedidos ao AFLUX; a ordem importa para a API nao rejeitar
+# Pearson_symbol_relax derruba a consulta com HTTP 500 quando pedido junto com
+# os demais campos; fica de fora (o spacegroup_relax ja identifica a simetria).
+FIELDS = ("compound,auid,spacegroup_relax,Egap,"
+          "energy_cell,energy_atom,density,volume_cell,geometry,species")
+
+PROPERTIES = [
+    "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
+    "formation_energy", "bulk_modulus", "shear_modulus", "eps_static",
+    "magmom", "phonon_freq", "spacegroup", "structure_cif",
+]
+NUMERIC_PROPS = {
+    "band_gap", "e_above_hull", "debye_T", "formation_energy", "bulk_modulus",
+    "shear_modulus", "eps_static", "magmom", "DOS_EF", "lambda", "omega_log",
+    "phonon_freq",
+}
+CANONICAL_COLUMNS = [
+    "material_id", "source", "source_version", "source_hash", "formula_reduced",
+    "spacegroup", "structure_cif", "family", "label_state", "Tc_K", "Tc_std",
+    "n_measurements", "Tc_censoring_L", "pressure_GPa", "pressure_state",
+    "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
+    "missingness_mask", "quality_tier", "tc_flags", "n_structures", "split",
+    "family_holdout", "also_in", "formation_energy", "bulk_modulus",
+    "shear_modulus", "eps_static", "magmom", "phonon_freq", "prop_sources",
+]
+HEAVY_FERMION_ELEMS = {"Ce", "Yb", "U", "Np", "Pu", "Pr", "Tm", "Sm", "Ho", "Er"}
+_ELEM_RE = re.compile(r"([A-Z][a-z]?)([0-9]*\.?[0-9]*)")
+_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z])[xX](?![a-z])")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                    stream=sys.stderr)
+log = logging.getLogger("aflow")
+
+
+def fetch(url, timeout=180, retries=5):
+    """GET com backoff: a API do AFLOW rejeita rajadas com DB Fail/Lux Fail."""
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read()
+            if body.startswith(b"DB Fail") or body.startswith(b"Lux Fail"):
+                raise RuntimeError(body[:80].decode("utf-8", "replace"))
+            return body
+        except Exception as e:
+            last = e
+            wait = 10 * attempt
+            log.warning("fetch falhou tentativa=%d url=%s err=%s", attempt, url[:90], str(e)[:100])
+            time.sleep(wait)
+    raise RuntimeError("fetch esgotou tentativas: " + str(last)[:150])
+
+
+def reduce_formula(formula):
+    if not isinstance(formula, str):
+        return None
+    f = formula.strip()
+    if not f or _PLACEHOLDER_RE.search(f):
+        return None
+    try:
+        from pymatgen.core import Composition
+        comp = Composition(f)
+        if not comp or any(a <= 0 for a in comp.values()):
+            return None
+        if "X" in {str(e.symbol) for e in comp.elements}:
+            return None
+        return comp.reduced_formula
+    except Exception:
+        return None
+
+
+def formula_elements(reduced):
+    return {m.group(1) for m in _ELEM_RE.finditer(reduced)}
+
+
+def infer_family(reduced):
+    elems = formula_elements(reduced)
+    if "Mo" in elems and ({"S", "Se", "Te"} & elems):
+        return "chevrel"
+    if "Cu" in elems and "O" in elems:
+        return "cuprate"
+    if "Fe" in elems and ({"As", "Se"} & elems):
+        return "ferrite"
+    if elems & HEAVY_FERMION_ELEMS:
+        return "heavy_fermion"
+    if "C" in elems and not ({"O"} & elems) and len(elems) <= 3:
+        return "carbon"
+    if "O" in elems:
+        return "oxide"
+    return "other"
+
+
+def aurl_to_cif_url(aurl, compound):
+    """aurl = 'aflowlib.duke.edu:AFLOWDATA/LIB2_WEB/CZn/60' -> URL do CIF.
+
+    O nome do arquivo e <compound>.<ultimo-segmento>.cif, onde compound e o
+    campo 'compound' do AFLUX (nao o diretorio pai): em
+    AFLOWDATA/ICSD_WEB/BCT/Cs1In3_ICSD_102867 o CIF e
+    Cs1In3_ICSD_102867.<id>.cif, nao BCT.<id>.cif.
+    """
+def aurl_to_cif_urls(aurl):
+    """Candidatos de URL do CIF para um aurl do AFLUX.
+
+    O nome do arquivo varia com o repositorio:
+      AFLOWDATA/LIB2_WEB/CZn/60            -> CZn.60.cif      (pai.nome)
+      AFLOWDATA/ICSD_WEB/BCT/Cs1In3_...    -> Cs1In3_....cif  (nome)
+    Devolve os dois candidatos em ordem; quem baixa usa o primeiro que
+    responder 200.
+    """
+    if not aurl or ":" not in aurl:
+        return []
+    host, path = aurl.split(":", 1)
+    path = path.strip("/")
+    parts = path.split("/")
+    name = parts[-1]
+    parent = parts[-2] if len(parts) >= 2 else name
+    base = "https://" + host + "/" + path + "/"
+    # ordem: pai.nome (LIB2_WEB) primeiro, depois nome (ICSD_WEB)
+    return [base + parent + "." + name + ".cif", base + name + ".cif"]
+
+
+def finalize(df, sha):
+    df = df.copy()
+    df["source"] = SOURCE
+    df["source_version"] = VERSION
+    df["source_hash"] = sha
+    df["formula_reduced"] = df["formula_reduced"].astype(str)
+    df = df[df["formula_reduced"].str.len() > 0].copy()
+
+    df["family"] = df["formula_reduced"].map(infer_family)
+    df["label_state"] = "unidentified"
+    df["Tc_K"] = np.nan
+    df["Tc_std"] = 0.0
+    df["n_measurements"] = 0
+    df["Tc_censoring_L"] = np.nan
+    df["pressure_GPa"] = np.nan
+    df["pressure_state"] = "absent"
+    has_struct = df["structure_cif"].astype(str).str.len() > 0
+    df["n_structures"] = np.where(has_struct, 1, 0)
+    df["material_id"] = [
+        hashlib.sha1((SOURCE + "|" + f).encode()).hexdigest()[:16]
+        for f in df["formula_reduced"]
+    ]
+
+    def mask(row):
+        m = 0
+        for i, prop in enumerate(PROPERTIES):
+            v = row.get(prop)
+            if v is None:
+                continue
+            if isinstance(v, float) and np.isnan(v):
+                continue
+            if isinstance(v, str) and not v.strip():
+                continue
+            m |= 1 << i
+        return m
+
+    df["missingness_mask"] = [mask(r) for r in df.to_dict(orient="records")]
+
+    def tier(row):
+        hs = isinstance(row.get("structure_cif"), str) and bool(row["structure_cif"].strip())
+        n = sum(1 for p_ in ("band_gap", "e_above_hull", "debye_T",
+                             "formation_energy", "bulk_modulus")
+                if pd.notna(row.get(p_)))
+        if hs and n >= 3:
+            return "A"
+        if hs:
+            return "B"
+        if n >= 1:
+            return "C"
+        return "D"
+
+    df["quality_tier"] = [tier(r) for r in df.to_dict(orient="records")]
+    df["tc_flags"] = ""
+    df["split"] = ""
+    df["also_in"] = ""
+    df["prop_sources"] = ""
+    df["family_holdout"] = False
+    for c in CANONICAL_COLUMNS:
+        if c not in df.columns:
+            df[c] = np.nan if c in NUMERIC_PROPS else ""
+    return df[CANONICAL_COLUMNS]
+
+
+class BatchUploader:
+    """Acumula partes e envia varias por commit.
+
+    O Hub limita a 256 commits por hora por repositorio. Um commit por parte
+    estoura o limite em qualquer fonte grande (o Alexandria sozinho gerou 225
+    partes). create_commit aceita varias operacoes de uma vez, entao o custo
+    vira 1 commit por lote.
+    """
+
+    def __init__(self, repo, prefix, batch_size=25):
+        self.repo = repo
+        self.prefix = prefix
+        self.batch_size = batch_size
+        self.pending = []
+        self.dir = Path("/tmp/parts")
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.sent = 0
+
+    def add(self, df, name):
+        p = self.dir / name
+        df.to_parquet(p, index=False, compression="zstd")
+        self.pending.append((p, self.prefix + "/" + name, len(df)))
+        log.info("parte pronta %s linhas=%d bytes=%d (lote %d/%d)",
+                 name, len(df), p.stat().st_size, len(self.pending), self.batch_size)
+        if len(self.pending) >= self.batch_size:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        from huggingface_hub import CommitOperationAdd, HfApi
+
+        ops = [CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(p))
+               for p, repo_path, _ in self.pending]
+        api = HfApi()
+        for attempt in range(1, 5):
+            try:
+                api.create_commit(repo_id=self.repo, repo_type="dataset",
+                                  operations=ops,
+                                  commit_message="ingest " + self.prefix + ": "
+                                                 + str(len(ops)) + " partes")
+                break
+            except Exception as e:
+                msg = str(e)
+                if "rate limit" in msg.lower():
+                    log.warning("rate limit de commits; esperando 15 min")
+                    time.sleep(900)
+                    continue
+                log.warning("commit falhou tentativa=%d err=%s", attempt, msg[:150])
+                if attempt == 4:
+                    raise
+                time.sleep(10 * attempt)
+        for p, repo_path, n in self.pending:
+            log.info("enviado %s linhas=%d", repo_path, n)
+            p.unlink(missing_ok=True)
+        self.sent += len(self.pending)
+        self.pending = []
+
+
+def query_aflux(nspecies, limit=None):
+    """Baixa os metadados de um nspecies. $paging(0,N) com N>0 devolve tudo."""
+    url = AFLUX + "?nspecies(" + str(nspecies) + "),$paging(0,1)," + FIELDS
+    log.info("consultando AFLUX nspecies=%d", nspecies)
+    body = fetch(url, timeout=600)
+    data = json.loads(body)
+    log.info("AFLUX nspecies=%d entradas=%d bytes=%d", nspecies, len(data), len(body))
+    if limit:
+        data = data[:limit]
+        log.info("limitado a %d entradas", len(data))
+    return data
+
+
+def build_rows(entries, with_cif):
+    rows = []
+    t0 = time.monotonic()
+    for i, e in enumerate(entries):
+        red = reduce_formula(e.get("compound"))
+        if not red:
+            continue
+        cif = ""
+        if with_cif:
+            # 404 e comum (o nome do CIF varia por repositorio): tenta os dois
+            # candidatos sem backoff, so a conexao lenta paga espera.
+            for url in aurl_to_cif_urls(e.get("aurl")):
+                try:
+                    req = urllib.request.Request(url, headers=UA)
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        cif = r.read().decode("utf-8", "replace")
+                    break
+                except Exception:
+                    continue
+        rows.append({
+            "formula_reduced": red,
+            "spacegroup": str(e.get("spacegroup_relax") or ""),
+            "structure_cif": cif,
+            "band_gap": e.get("Egap"),
+            "formation_energy": e.get("energy_atom"),
+            "source_id": e.get("auid"),
+        })
+        if (i + 1) % 500 == 0:
+            log.info("convertido %d/%d cif=%s elapsed=%.0fs",
+                     i + 1, len(entries), with_cif, time.monotonic() - t0)
+    return pd.DataFrame(rows)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--nspecies", default="1,2,3", help="lista, ex: 1,2,3")
+    ap.add_argument("--limit", type=int, default=None, help="max entradas por nspecies")
+    ap.add_argument("--no-cif", action="store_true", help="nao baixa CIF (so metadados)")
+    ap.add_argument("--repo", default=REPO)
+    args = ap.parse_args()
+
+    t0 = time.monotonic()
+    ns = [int(x) for x in args.nspecies.split(",")]
+    log.info("inicio aflow nspecies=%s limit=%s cif=%s", ns, args.limit, not args.no_cif)
+
+    uploader = BatchUploader(args.repo, "parts/aflow")
+    part = 0
+    total = 0
+    for n in ns:
+        entries = query_aflux(n, args.limit)
+        if not entries:
+            log.warning("nspecies=%d sem entradas", n)
+            continue
+        df = build_rows(entries, with_cif=not args.no_cif)
+        if df.empty:
+            log.warning("nspecies=%d sem formulas parseaveis", n)
+            continue
+        for c in NUMERIC_PROPS:
+            if c in df.columns:
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+        df = finalize(df, "aflux-nspecies-" + str(n))
+        for start in range(0, len(df), CHUNK_ROWS):
+            chunk = df.iloc[start:start + CHUNK_ROWS]
+            name = "aflow-ns" + str(n) + "-part-" + format(part, "04d") + ".parquet"
+            uploader.add(chunk, name)
+            part += 1
+            total += len(chunk)
+        log.info("nspecies=%d concluido linhas=%d total=%d elapsed=%.0fs",
+                 n, len(df), total, time.monotonic() - t0)
+
+    uploader.flush()
+    log.info("concluido linhas=%d partes=%d commits=%d em %.0fs",
+             total, part, uploader.sent // uploader.batch_size + 1, time.monotonic() - t0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

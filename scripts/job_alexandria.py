@@ -168,32 +168,60 @@ def finalize(df, sha):
     return df[CANONICAL_COLUMNS]
 
 
-def upload(df, shard, part, repo):
-    from huggingface_hub import HfApi
+class BatchUploader:
+    """Envia varias partes por commit: o Hub limita a 256 commits por hora."""
 
-    out = Path("/tmp/parts")
-    out.mkdir(parents=True, exist_ok=True)
-    name = "alexandria-s" + format(shard, "02d") + "-part-" + format(part, "04d") + ".parquet"
-    p = out / name
-    df.to_parquet(p, index=False, compression="zstd")
-    api = HfApi()
-    for attempt in range(1, 4):
-        try:
-            api.upload_file(path_or_fileobj=str(p),
-                            path_in_repo="parts/alexandria/" + name,
-                            repo_id=repo, repo_type="dataset",
-                            commit_message="alexandria " + name)
-            log.info("enviado %s linhas=%d bytes=%d", name, len(df), p.stat().st_size)
-            break
-        except Exception as e:
-            log.warning("upload falhou %s tentativa=%d err=%s", name, attempt, str(e)[:150])
-            if attempt == 3:
-                raise
-            time.sleep(5 * attempt)
-    p.unlink(missing_ok=True)
+    def __init__(self, repo, prefix, batch_size=25):
+        self.repo = repo
+        self.prefix = prefix
+        self.batch_size = batch_size
+        self.pending = []
+        self.dir = Path("/tmp/parts")
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.commits = 0
+
+    def add(self, df, name):
+        p = self.dir / name
+        df.to_parquet(p, index=False, compression="zstd")
+        self.pending.append((p, self.prefix + "/" + name, len(df)))
+        log.info("parte pronta %s linhas=%d bytes=%d (lote %d/%d)",
+                 name, len(df), p.stat().st_size, len(self.pending), self.batch_size)
+        if len(self.pending) >= self.batch_size:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        from huggingface_hub import CommitOperationAdd, HfApi
+
+        ops = [CommitOperationAdd(path_in_repo=rp, path_or_fileobj=str(p))
+               for p, rp, _ in self.pending]
+        api = HfApi()
+        for attempt in range(1, 6):
+            try:
+                api.create_commit(repo_id=self.repo, repo_type="dataset",
+                                  operations=ops,
+                                  commit_message="ingest " + self.prefix + ": "
+                                                 + str(len(ops)) + " partes")
+                break
+            except Exception as e:
+                msg = str(e)
+                if "rate limit" in msg.lower():
+                    log.warning("rate limit de commits; esperando 15 min")
+                    time.sleep(900)
+                    continue
+                log.warning("commit falhou tentativa=%d err=%s", attempt, msg[:150])
+                if attempt == 5:
+                    raise
+                time.sleep(10 * attempt)
+        for p, rp, n in self.pending:
+            log.info("enviado %s linhas=%d", rp, n)
+            p.unlink(missing_ok=True)
+        self.commits += 1
+        self.pending = []
 
 
-def process_shard(i, repo):
+def process_shard(i, repo, uploader):
     from huggingface_hub import hf_hub_download
     from pymatgen.core import Structure
 
@@ -239,7 +267,8 @@ def process_shard(i, repo):
     n = 0
     for part, start in enumerate(range(0, len(out), CHUNK_ROWS)):
         chunk = out.iloc[start:start + CHUNK_ROWS]
-        upload(chunk, i, part, repo)
+        name = "alexandria-s" + format(i, "02d") + "-part-" + format(part, "04d") + ".parquet"
+        uploader.add(chunk, name)
         n += len(chunk)
     return n
 
@@ -260,14 +289,17 @@ def main():
         chosen = [int(x) for x in args.shards.split(",")]
 
     log.info("inicio alexandria shards=%s (%d)", args.shards, len(chosen))
+    uploader = BatchUploader(args.repo, "parts/alexandria")
     total = 0
     for i in chosen:
         try:
-            total += process_shard(i, args.repo)
+            total += process_shard(i, args.repo, uploader)
         except Exception as e:
             log.error("shard %d falhou: %s", i, str(e)[:200])
         log.info("progresso linhas=%d elapsed=%.0fs", total, time.monotonic() - t0)
-    log.info("concluido linhas=%d em %.0fs", total, time.monotonic() - t0)
+    uploader.flush()
+    log.info("concluido linhas=%d commits=%d em %.0fs",
+             total, uploader.commits, time.monotonic() - t0)
     return 0
 
 

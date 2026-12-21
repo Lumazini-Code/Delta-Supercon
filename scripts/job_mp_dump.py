@@ -279,28 +279,57 @@ def finalize(df, source, version, sha):
     return df[CANONICAL_COLUMNS + ["efermi"]]
 
 
-def upload(df, part_index, repo):
-    from huggingface_hub import HfApi
+class BatchUploader:
+    """Envia varias partes por commit: o Hub limita a 256 commits por hora."""
 
-    out = Path("/tmp/parts")
-    out.mkdir(parents=True, exist_ok=True)
-    p = out / ("mp_dump-part-" + format(part_index, "04d") + ".parquet")
-    df.to_parquet(p, index=False, compression="zstd")
-    api = HfApi()
-    for attempt in range(1, 4):
-        try:
-            api.upload_file(path_or_fileobj=str(p),
-                            path_in_repo="parts/mp_dump/" + p.name,
-                            repo_id=repo, repo_type="dataset",
-                            commit_message="mp_dump " + p.name)
-            log.info("enviado %s linhas=%d bytes=%d", p.name, len(df), p.stat().st_size)
-            break
-        except Exception as e:
-            log.warning("upload falhou %s tentativa=%d err=%s", p.name, attempt, str(e)[:150])
-            if attempt == 3:
-                raise
-            time.sleep(5 * attempt)
-    p.unlink(missing_ok=True)
+    def __init__(self, repo, prefix, batch_size=25):
+        self.repo = repo
+        self.prefix = prefix
+        self.batch_size = batch_size
+        self.pending = []
+        self.dir = Path("/tmp/parts")
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.commits = 0
+
+    def add(self, df, name):
+        p = self.dir / name
+        df.to_parquet(p, index=False, compression="zstd")
+        self.pending.append((p, self.prefix + "/" + name, len(df)))
+        log.info("parte pronta %s linhas=%d bytes=%d (lote %d/%d)",
+                 name, len(df), p.stat().st_size, len(self.pending), self.batch_size)
+        if len(self.pending) >= self.batch_size:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        from huggingface_hub import CommitOperationAdd, HfApi
+
+        ops = [CommitOperationAdd(path_in_repo=rp, path_or_fileobj=str(p))
+               for p, rp, _ in self.pending]
+        api = HfApi()
+        for attempt in range(1, 6):
+            try:
+                api.create_commit(repo_id=self.repo, repo_type="dataset",
+                                  operations=ops,
+                                  commit_message="ingest " + self.prefix + ": "
+                                                 + str(len(ops)) + " partes")
+                break
+            except Exception as e:
+                msg = str(e)
+                if "rate limit" in msg.lower():
+                    log.warning("rate limit de commits; esperando 15 min")
+                    time.sleep(900)
+                    continue
+                log.warning("commit falhou tentativa=%d err=%s", attempt, msg[:150])
+                if attempt == 5:
+                    raise
+                time.sleep(10 * attempt)
+        for p, rp, n in self.pending:
+            log.info("enviado %s linhas=%d", rp, n)
+            p.unlink(missing_ok=True)
+        self.commits += 1
+        self.pending = []
 
 
 def main():
@@ -328,6 +357,7 @@ def main():
         chosen = [int(x) for x in args.shards.split(",")]
 
     sha = "figshare-43350447"
+    uploader = BatchUploader(args.repo, "parts/mp_dump")
     total_rows = 0
     for n, idx in enumerate(chosen):
         e = entries[idx]
@@ -344,10 +374,12 @@ def main():
             continue
         df = finalize(df, "mp_dump", "v2022.10.28", sha)
         total_rows += len(df)
-        upload(df, idx, args.repo)
+        uploader.add(df, "mp_dump-part-" + format(idx, "04d") + ".parquet")
         log.info("progresso linhas=%d elapsed=%.0fs", total_rows, time.monotonic() - t0)
 
-    log.info("concluido linhas=%d em %.0fs", total_rows, time.monotonic() - t0)
+    uploader.flush()
+    log.info("concluido linhas=%d commits=%d em %.0fs",
+             total_rows, uploader.commits, time.monotonic() - t0)
     return 0
 
 
