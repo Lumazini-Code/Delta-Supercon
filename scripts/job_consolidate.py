@@ -139,6 +139,12 @@ def scan_part(path):
     return best, agg
 
 
+def _collect_task(task):
+    """Wrapper picklable para a passada 2 no ProcessPoolExecutor."""
+    path, winners = task
+    return collect_winners(path, winners)
+
+
 def enrich(d, agg):
     """Aplica os agregados de Tc e a lista de fontes a um bloco de linhas."""
     a = d["formula_reduced"].map(agg)
@@ -243,29 +249,53 @@ def consolidate(repo, holdout_family, seed, workers):
     written = 0
     writer = None
     seen = set()
-    for n, pi in enumerate(sorted(by_part)):
-        d = collect_winners(parts[pi], by_part[pi])
-        if d is None or d.empty:
-            continue
-        # dedupe entre partes: a mesma formula pode vencer em duas partes com
-        # score igual; a primeira que aparece fica.
-        d = d[~d["formula_reduced"].isin(seen)]
-        if d.empty:
-            continue
-        seen.update(d["formula_reduced"].tolist())
-        d = enrich(d, agg)
-        d = d[[c for c in CANONICAL_COLUMNS if c in d.columns]]
-        if writer is None:
-            import pyarrow as pa
-            import pyarrow.parquet as pqw
-            writer = pqw.ParquetWriter(pq, pa.Table.from_pandas(d, preserve_index=False).schema,
-                                       compression="zstd")
-        writer.write(pa.Table.from_pandas(d, preserve_index=False))
-        written += len(d)
-        del d
-        if (n + 1) % 50 == 0:
-            log.info("passada 2: %d/%d partes linhas=%d %.0fs",
-                     n + 1, len(by_part), written, time.monotonic() - t2)
+    # A passada 2 e CPU-bound (decodificar parquet inteiro + pandas), entao roda
+    # em processos. Cada worker devolve so as linhas vencedoras da sua parte; o
+    # pai deduplica entre partes e escreve em blocos.
+    tasks = [(parts[pi], by_part[pi]) for pi in sorted(by_part)]
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            it = ex.map(_collect_task, tasks, chunksize=1)
+            for n, d in enumerate(it):
+                if d is not None and not d.empty:
+                    d = d[~d["formula_reduced"].isin(seen)]
+                    if not d.empty:
+                        seen.update(d["formula_reduced"].tolist())
+                        d = enrich(d, agg)
+                        d = d[[c for c in CANONICAL_COLUMNS if c in d.columns]]
+                        if writer is None:
+                            import pyarrow as pa
+                            import pyarrow.parquet as pqw
+                            writer = pqw.ParquetWriter(
+                                pq, pa.Table.from_pandas(d, preserve_index=False).schema,
+                                compression="zstd")
+                        writer.write(pa.Table.from_pandas(d, preserve_index=False))
+                        written += len(d)
+                if (n + 1) % 50 == 0:
+                    log.info("passada 2: %d/%d partes linhas=%d %.0fs",
+                             n + 1, len(tasks), written, time.monotonic() - t2)
+    else:
+        for n, (p, w) in enumerate(tasks):
+            d = collect_winners(p, w)
+            if d is None or d.empty:
+                continue
+            d = d[~d["formula_reduced"].isin(seen)]
+            if d.empty:
+                continue
+            seen.update(d["formula_reduced"].tolist())
+            d = enrich(d, agg)
+            d = d[[c for c in CANONICAL_COLUMNS if c in d.columns]]
+            if writer is None:
+                import pyarrow as pa
+                import pyarrow.parquet as pqw
+                writer = pqw.ParquetWriter(
+                    pq, pa.Table.from_pandas(d, preserve_index=False).schema,
+                    compression="zstd")
+            writer.write(pa.Table.from_pandas(d, preserve_index=False))
+            written += len(d)
+            if (n + 1) % 50 == 0:
+                log.info("passada 2: %d/%d partes linhas=%d %.0fs",
+                         n + 1, len(tasks), written, time.monotonic() - t2)
     if writer is not None:
         writer.close()
     log.info("passada 2 concluida linhas=%d em %.0fs bytes=%d",
@@ -348,7 +378,8 @@ def consolidate(repo, holdout_family, seed, workers):
             "split": df["split"].value_counts().to_dict(),
             "quality_tier": df["quality_tier"].value_counts().to_dict(),
         },
-        "missing_rate": {p: round(float(df[p].isna().mean()), 4) for p in PROPERTIES},
+        "missing_rate": {p: round(float(df[p].isna().mean()), 4)
+                         for p in PROPERTIES if p in df.columns},
         "tc_stats": {
             "count": int(df["Tc_K"].notna().sum()),
             "mean": round(float(df["Tc_K"].mean()), 3) if df["Tc_K"].notna().any() else None,
