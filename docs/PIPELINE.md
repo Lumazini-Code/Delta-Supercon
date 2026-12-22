@@ -907,6 +907,53 @@ preenchidos.
 groups porque era escrito em blocos via `ParquetWriter` — o viewer funcionava.
 O merge trocou por um `to_parquet` único e quebrou.
 
+### 3.10.11 "Fonte de fora" é o dedupe funcionando (2026-12-22)
+
+Dúvida recorrente: uma fonte tem N linhas nas partes e M << N no canonical —
+está sub-representada? **Não.** Medido lendo `also_in` das 3.717.708 linhas do
+canonical:
+
+| fonte | linhas nas partes | fórmulas no canonical | % do canonical |
+|---|---:|---:|---:|
+| alexandria | 5.068.744 | 2.959.301 | 79,6% |
+| omat24 | 1.171.316 | 706.755 | 19,0% |
+| gnome | 554.054 | 554.054 | 14,9% |
+| oqmd_toolkit | 1.021.320 | 503.599 | 13,5% |
+| mp_dump | 1.295.710 | 106.500 | 2,9% |
+| jarvis | 187.804 | 65.321 | 1,8% |
+| aflow | 54.277 | 5.970 | 0,2% |
+
+(a soma passa de 100% porque uma fórmula pode vir de várias fontes — é o
+`also_in`.)
+
+**A conta fecha exata:** as partes somam 9,67 M linhas; a união de fórmulas
+distintas de todas as fontes é **3.717.708** — o número de linhas do canonical,
+ao centésimo. O gate exige `formula_duplicada = 0`, então as 5,95 M linhas
+absorvidas não são descartadas: ficam registradas em `also_in`, preenchido em
+100% das linhas.
+
+O `merge_datasets.py` faz **coalesce por coluna** (§3.10.8): para cada fórmula,
+cada propriedade vem da fonte de maior prioridade que a tenha. Não é "linha
+vencedora" — é a união do que cada fonte sabe, e `prop_sources` diz qual fonte
+deu cada valor.
+
+**Consequência prática:** para "completar" uma fonte, o trabalho é rodar mais
+**ingest** (mais partes), não mexer no merge. E duas fontes não têm nenhuma
+fórmula nova: `omat24` (0 de 367.112) e `matbench_phonons` (0 de 1.080).
+Consolidá-las só reescreve linhas existentes.
+
+**O que realmente faltava (2026-12-22):** o `mp_dump` tinha 9 shards nunca
+processados (80–87 e 115). Os 80–87 entraram (80.000 linhas); o 115 tinha CRC de
+gzip quebrado na origem e foi recuperado com `scripts/data/recover_shard.py`
+(9.982 linhas em 5 partes). O mp_dump agora tem 147 partes, sem índice faltando.
+
+**Armadilha do shard 115:** o formato é diferente do 88. O `output` não tem
+`structure`/`bandgap`/`energy_per_atom` — só `ionic_steps` (trajetória de
+relaxação), com a estrutura e a energia no **último passo iônico**. E o JSON não
+tem `formula_pretty`: o extrator original descartava 100% das entradas
+(`formulas reduziveis: 0 de 0`). A fórmula tem de sair da própria estrutura
+(`st.composition.reduced_formula`).
+
 ## 4. Estado medido da última execução
 
 ```

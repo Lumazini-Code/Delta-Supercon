@@ -204,3 +204,26 @@ O servidor do AFLOW recusa conexões dos IPs da AWS usados pelos Jobs
 na mesma execução, então o bloqueio é do lado remoto. `scripts/net_test.py`
 reproduz o diagnóstico de dentro de um Job. Quando isso acontecer, registrar a
 pendência e seguir para outra fonte — não insistir.
+
+## O canonical já usa o máximo de cada dataset
+
+Antes de concluir que uma fonte está "de fora" do banco principal, conferir se
+não é só o dedupe funcionando. Medido em 2026-12-22:
+
+- As partes somam **9,67 M linhas**; o canonical tem **3.717.708** — exatamente
+  o número de **fórmulas distintas** na união de todas as fontes.
+- O gate exige `formula_duplicada = 0`: uma linha por fórmula. As linhas
+  absorvidas não são descartadas, ficam registradas em `also_in` (preenchido em
+  100% das linhas).
+- O `merge_datasets.py` faz **coalesce por coluna**: para cada fórmula, cada
+  propriedade vem da fonte de maior prioridade que a tenha. Não é "linha
+  vencedora" — é a união do que cada fonte sabe, e `prop_sources` diz qual
+  fonte deu cada valor.
+
+Ou seja: uma fonte com menos linhas no canonical do que nas partes não está
+sub-representada — ela contribuiu com o que tinha, e o resto foi absorvido por
+fórmulas que outra fonte já trazia. Para "completar" uma fonte, o trabalho é
+rodar mais **ingest** (mais partes), não mexer no merge.
+
+Consequência prática: `omat24` e `matbench_phonons` não têm **nenhuma** fórmula
+nova (0 de 367.112 e 0 de 1.080). Consolidá-los só reescreve linhas existentes.
