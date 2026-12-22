@@ -478,7 +478,11 @@ def main():
     total = 0
     for i in range(0, len(ids), args.window):
         chunk = ids[i:i + args.window]
-        name = "part-" + format(win, "04d") + ".parquet"
+        # O nome leva o shard: com 5 Jobs em paralelo, todos comecariam em
+        # win=0 e escreveriam no mesmo part-0000.parquet, sobrescrevendo um ao
+        # outro. Com o sufixo, cada shard tem sua propria sequencia.
+        name = ("part-s" + format(shard_i, "02d") + "-"
+                + format(win, "04d") + ".parquet")
         path_in_repo = "parts/" + SOURCE + "/" + name
         if args.skip_existing and _part_exists(args.repo, path_in_repo):
             log.info("janela ja existe, pulando %s", name)
