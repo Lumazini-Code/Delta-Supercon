@@ -146,7 +146,7 @@ NUMERIC_PROPS = {
 
 CANONICAL_COLUMNS = [
     "material_id", "source", "source_version", "source_hash", "formula_reduced",
-    "spacegroup", "structure_cif", "family", "label_state", "Tc_K", "Tc_std",
+    "spacegroup", "structure_cif", "has_cif", "family", "label_state", "Tc_K", "Tc_std",
     "n_measurements", "Tc_censoring_L", "pressure_GPa", "pressure_state",
     "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
     "missingness_mask", "quality_tier", "tc_flags", "n_structures", "split",
@@ -249,6 +249,10 @@ def finalize_part(df, source, version, sha):
     )
 
     has_struct = df["structure_cif"].astype(str).str.len() > 0
+    # has_cif existe para que a consolidacao decida a linha vencedora sem
+    # decodificar o blob do CIF: ele e ~78% dos bytes de cada parte e so serve
+    # como booleano na passada 1.
+    df["has_cif"] = has_struct.astype(bool)
     df["n_structures"] = np.where(has_struct, 1, 0)
 
     df["material_id"] = [

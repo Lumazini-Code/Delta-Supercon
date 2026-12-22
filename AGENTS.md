@@ -23,6 +23,8 @@ quais propriedades físicas causam a supercondutividade.
 - **Google Colab** é usado para inferência quando a máquina local não suportar.
   O Colab não tem API/MCP gratuito, então a inferência lá é **manual via
   Playwright** (`browser_*`), não por tool dedicada.
+- **Suas descobertas** sobre o projeto (estruturas de scripts, descobertas de otimização, etc)
+  **devem** ser gravadas neste arquivo (AGENTS.md), para orientar a sempre agir da mesma forma
 
 ## Regra de veracidade
 

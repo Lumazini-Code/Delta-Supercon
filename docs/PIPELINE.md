@@ -632,6 +632,232 @@ máx 294 K), gate 4/4. Preenchimento: `e_above_hull` 97,6%,
 `band_gap` 12,0%, `magmom` 11,2%, `bulk_modulus` 3,6%.
 `lambda`, `omega_log`, `DOS_EF`, `phonon_freq`, `debye_T`: 100% ausentes.
 
+## 3.10 Consolidação: onde o tempo vai de verdade (medido 2026-12-22)
+
+Medições feitas com 21 partes reais do repo (99,4 MB, 368.185 linhas) em
+`/tmp/bench`, sem tocar no pipeline. Scripts em `/tmp/bench/bench{2..19}.py`.
+
+### 3.10.1 O gargalo não era CPU: era decodificar o CIF
+
+O docstring antigo dizia que a passada 1 era "CPU-bound (decodificar parquet +
+pandas)". Está errado em parte. `structure_cif` responde por **78% dos bytes**
+de cada parte (3,14 MB de 4,0 MB numa parte de alexandria), e a passada 1 lia a
+coluna inteira só para saber se estava vazia.
+
+| etapa | tempo/parte | % |
+|---|---|---|
+| ler `DECISION_COLUMNS` (com CIF) | 0,46 s | 100% |
+| ler as mesmas colunas **sem** CIF | 0,04 s | 9% |
+| só decodificar `structure_cif` p/ `binary_length` | 0,44 s | 96% |
+
+Não dá para contornar pelas estatísticas do Parquet: a coluna tem
+`has_min_max: False`, então não há como saber se está vazia sem decodificar.
+A saída é materializar o booleano no ingest (`has_cif`).
+
+### 3.10.2 O que rendeu e o que não rendeu
+
+| estratégia | tempo (21 partes) | veredito |
+|---|---|---|
+| 2 passadas, pass1 com CIF (antes) | 1,59 s | baseline |
+| **`has_cif` no lugar do CIF na pass1** | **1,07 s** | **−33%, aplicado** |
+| 1 passada + dedupe em memória | 1,12 s | neutro **depois** do `has_cif` |
+| pass1 sem CIF (score sem o termo +4) | 1,40 s | muda a semântica do score |
+| DuckDB 1 passada + `COPY TO` | 2,13 s | pior; estourou OOM com `memory_limit=6GB` |
+| `pyarrow.dataset` (leitura paralela) | 0,012 s | ótimo p/ ler, não resolve o dedupe |
+| threads (2/4/8) na passada 1 | 0,59–0,62 s | não ajuda — GIL serializa o pandas |
+| `ProcessPoolExecutor` | quebrou | `BrokenProcessPool` por memória |
+| pandas `groupby` vetorizado | 15,9 s | **12x pior** que o loop Python atual |
+
+Duas armadilhas de "otimização": vetorizar a agregação com `groupby` é mais
+lento que o loop Python atual, e trocar para DuckDB é mais lento e mais faminto
+de RAM que o caminho pandas.
+
+**A fusão das duas passadas foi medida e descartada.** Antes do `has_cif` ela
+dava −22% (1,59 → 1,24 s). Depois do `has_cif` a passada 1 fica barata e a
+fusão passa a custar caro: ler tudo de uma vez e guardar as vencedoras locais
+(300.075 linhas com CIF, ~3,1 GB de pico) dá 1,12 s contra 1,07 s das duas
+passadas. As duas mudanças são redundantes — o ganho vem de não decodificar o
+CIF, não de economizar a segunda leitura.
+
+### 3.10.3 O piso real é o download
+
+O repo tem **532 partes, 2,04 GB**. Medido em 161,5 MB de amostra:
+
+| workers | tempo | throughput |
+|---|---|---|
+| 1 | 107,3 s | 1,5 MB/s |
+| 4 | 29,9 s | 5,4 MB/s |
+| 8 | 19,1 s | 8,4 MB/s |
+| **16** | **17,4 s** | **9,3 MB/s** |
+
+Extrapolando para 2,04 GB: **~23 min single-thread contra ~3,7 min com 16**.
+Acima de 16 não ganha. `snapshot_download` já paraleliza, mas o
+`max_workers` agora é explícito (`DOWNLOAD_WORKERS = 16`).
+
+Ler direto do `hf://` com DuckDB + httpfs funciona, mas custa **~2 s por
+parte de 4 MB** (latência domina, não banda) — só serve para consulta pontual,
+não para a passada inteira.
+
+### 3.10.4 Consolidação incremental (o caso de "dataset novo")
+
+Sem índice, adicionar um dataset novo relê as 532 partes. Com o índice
+(`/tmp/final/index.parquet`: fórmula → score, parte, linha + agregados de Tc e
+fontes), só as partes ausentes do índice entram na passada 1.
+
+**A passada 1 sozinha não bastava.** Ela é barata (1 s para 21 partes) e a
+passada 2 domina (15 s), então indexar só a passada 1 dava 1,0x de ganho no
+total. A passada 2 também virou incremental: as linhas do canonical cujo
+vencedor continua na mesma parte são reaproveitadas, e só as fórmulas cujo
+vencedor veio de uma parte nova são rematerializadas do disco. Ler o canonical
+(~69 MB) é ~3x mais barato que reler as partes (~99 MB).
+
+Medido de ponta a ponta com as 21 partes reais (mesmas 225.648 linhas nas três
+situações):
+
+| rodada | tempo | passada 1 | passada 2 |
+|---|---|---|---|
+| 1ª (sem índice, `--full`) | 17,6 s | 21 partes | 15 s, rematerializa tudo |
+| 2ª (índice completo) | **3,4 s** | 0 partes | 1 s, reaproveita 225.648 |
+| 3ª (5 partes novas) | **7,7 s** | 5 partes | 5 s, reaproveita 149.463 / rematerializa 76.185 |
+
+**5,1x** quando nada é novo, **2,3x** quando 5 de 21 partes são novas. O ganho
+cresce com o acervo: o custo deixa de ser O(dados totais) e passa a ser
+O(dados novos + tamanho do canonical).
+
+O índice preserva fórmulas e agregados (verificado: mesmas 225.648 fórmulas,
+`tc_sum`/`tc_cnt`/`sources` idênticos). `--full` ignora o índice e reprocessa
+tudo.
+
+O índice é gravado **antes** da passada 2: se a passada 2 falhar, a próxima
+execução não paga de novo a leitura das partes já decididas.
+
+### 3.10.5 Compressão
+
+| compressão | tempo (3 partes) | tamanho |
+|---|---|---|
+| snappy | 0,11 s | 20,9 MB |
+| **zstd nível 1** | **0,14 s** | **12,0 MB** |
+| zstd nível 3 | 0,20 s | 12,6 MB |
+| zstd nível 9 | 0,78 s | 11,3 MB |
+| nenhuma | 0,06 s | 65,7 MB |
+
+Nível 1 é o ponto: 43% menor que snappy no mesmo tempo. Nível 9 leva 5,6x mais
+para economizar 0,7 MB.
+
+### 3.10.6 O que ficou no código
+
+- `has_cif` (bool) no esquema canônico, preenchido no `ingest.py`; a passada 1
+  lê ele e nunca o CIF. Partes antigas sem a coluna caem no caminho caro, que
+  continua correto.
+- `DOWNLOAD_WORKERS = 16` no `snapshot_download`.
+- `ZSTD_LEVEL = 1` nas duas escritas.
+- Índice persistido + `--full` (`load_index`/`save_index`).
+- Passada 2 incremental: reaproveita do canonical as fórmulas cujo vencedor não
+  mudou de parte; escreve em `canonical.tmp.parquet` e renomeia no fim.
+
+### 3.10.7 Armadilhas encontradas ao aplicar
+
+- **`snapshot_download` devolve `str`, não `Path`.** O código antigo fazia
+  `Path(local).glob(...)` e funcionava por acaso; ao usar `local / pname` para
+  montar o caminho da parte, o `str / str` estoura `TypeError`. Agora `local`
+  é convertido para `Path` logo após o download.
+- **A escrita da passada 2 tem de ir para um arquivo temporário.** No modo
+  incremental o canonical antigo está aberto para leitura; escrever por cima
+  dele corromperia a origem. Escreve em `canonical.tmp.parquet` e só renomeia
+  depois de fechar o writer.
+- **O rename não pode depender de `reuse`.** Na primeira versão o
+  `target.replace(pq)` estava dentro do `if reuse`, então o modo `--full`
+  terminava sem canonical e estourava `FileNotFoundError` no `pq.stat()`.
+
+### 3.10.8 Consolidação por coluna: `job_merge.py` (2026-12-22)
+
+O `job_consolidate.py` escolhe **uma linha vencedora por fórmula** e descarta as
+demais. Isso joga fora propriedade que só a linha perdedora tinha. Medido em 21
+partes reais (225.648 fórmulas):
+
+| propriedade | winner-row | merge por coluna | ganho |
+|---|---:|---:|---:|
+| e_above_hull | 216.925 | 220.127 | +3.202 |
+| bulk_modulus | 15.076 | 18.860 | +3.784 |
+| shear_modulus | 15.076 | 18.860 | +3.784 |
+| eps_static | 35.083 | 39.462 | +4.379 |
+| magmom | 128.962 | 130.283 | +1.321 |
+| spacegroup | 139.488 | 143.711 | +4.223 |
+| band_gap | 190.979 | 190.980 | +1 |
+
+O `job_merge.py` resolve **cada propriedade de forma independente**: para cada
+fórmula vale o primeiro valor não nulo na ordem de prioridade das fontes
+(`SOURCE_PRIORITY`: mp_dump, mp_toolkit, oqmd_toolkit, alexandria, jarvis_dft,
+aflow, gnome, omat24, 3dsc_mp, 3dsc_icsd, foundry, supercon_mdr,
+matbench_phonons). A linha continua única por fórmula — o gate exige
+`formula_duplicada = 0` — mas o conteúdo é a união do que cada fonte sabe.
+
+**`prop_sources` passou a ser preenchido** (era coluna vazia no
+`job_consolidate.py`): `e_above_hull:2;band_gap:4;formation_energy:2;...`, onde
+o número é a prioridade da fonte que deu o valor. 100% das linhas.
+
+Duas passadas, com as técnicas de §3.10:
+
+- **passada 1** lê as colunas de propriedade e guarda, por fórmula, o melhor
+  valor de CADA propriedade (valor + prioridade) e os agregados de Tc. Estado
+  limitado pelo número de fórmulas, não de linhas.
+- **passada 2** materializa só o CIF das fórmulas que têm estrutura.
+
+Medido: 23,8 s para 21 partes (225.648 linhas), gate 4/4, saída idêntica em
+número de linhas ao winner-row. Incremental: 16,4 s (1,4x) — o ganho é menor
+que os 5,1x do `job_consolidate.py` porque a passada 2 do merge ainda relê o
+CIF de todas as fórmulas com estrutura.
+
+**Armadilha medida:** `spacegroup` é `large_string`, não número. Contar
+`notna()` numa coluna de texto devolve o total de linhas (225.648) e esconde
+que 86.160 estão vazias. O número correto do winner-row é 139.488 — o merge
+ganha 4.223, não perde 81.937 (o primeiro benchmark que fiz forçou
+`to_numeric` e deu um resultado falso).
+
+### 3.10.9 O merge rodou em produção (2026-12-22)
+
+Job `6b2a88a0b24e6835cb5f9b17`, `cpu-upgrade`, 8 min (488 s), 591 partes,
+2,53 GB. Saída: 3.717.708 linhas, gate 4/4, parquet 1,02 GB.
+
+**Ganho de preenchimento contra o canonical anterior** (mesmas 3.717.708 linhas):
+
+| propriedade | antes | depois | linhas ganhas |
+|---|---:|---:|---:|
+| eps_static | 0,9994 | 0,9881 | **+42.010** |
+| bulk_modulus | 0,9998 | 0,9934 | **+23.793** |
+| shear_modulus | 0,9998 | 0,9934 | **+23.793** |
+| e_above_hull | 0,0065 | 0,0047 | **+6.692** |
+| debye_T | 1,0000 | 0,9987 | **+4.833** |
+| phonon_freq | 1,0000 | 0,9997 | **+1.115** |
+
+`band_gap`, `formation_energy` e `magmom` não mudaram: o valor já vinha da
+fonte de maior prioridade, então o coalesce não tinha o que acrescentar.
+
+**Bug encontrado no canonical anterior: o `split` estava vazio.** O
+`job_consolidate.py` escreve o parquet na passada 2 (linhas 352–412) e só
+calcula os splits depois (linha 452) — e nunca reescreve o arquivo. O
+`audit.json` dizia `train 2.023.534 / test 1.441.231 / val 252.943`, mas o
+parquet publicado tinha `split = ""` em 100% das linhas (verificado em 20 dos
+437 row groups). O `job_merge.py` escreve depois dos splits, então isso está
+corrigido: o parquet novo tem `train 2.023.394 / test 1.441.389 / val 252.925`.
+
+**Memória: dict de dicts não cabia.** Medido em 21 partes (225.648 fórmulas):
+o estado em dict de dicts deu 2,03 GB de pico e extrapolava para 33 GB em
+3,7 M fórmulas — não cabe nos 32 GB do `cpu-upgrade`. Arrays numpy deram
+0,37 GB e 6,2 GB extrapolado. O núcleo foi reescrito com arrays: 12 floats por
+fórmula custam 96 bytes em array contra ~1,5 KB num dict de dicts. Em produção
+o frame final ficou em 5,73 GB.
+
+**Armadilha: `pd.read_parquet(columns=...)` levanta `ArrowInvalid` quando a
+coluna não existe.** 477 das 591 partes são anteriores ao `has_cif`; o Job
+morreu com `No match for FieldRef.Name(has_cif)`. A leitura agora consulta o
+schema antes (`pq.ParquetFile(path).schema_arrow.names`) e pede só o que
+existe.
+
+**Fonte `?` no audit:** 18 linhas caíram no bitmask de fontes com prioridade
+acima de `N_SOURCES` e viraram `?`. São as do `aflow_debye`, que não está em
+`SOURCE_PRIORITY`. Cosmético, mas vale corrigir na próxima.
+
 ## 4. Estado medido da última execução
 
 ```
@@ -671,3 +897,11 @@ início/fim e heartbeat).
 - Estrutura do pipeline e gate — `DATASETS.md` §5.5 e §5.6
 - Armadilhas de API do MP — observadas em `scripts/fetch_mp.py` e
   `logs/fetch_mp-*.jsonl`
+- Medições de consolidação (§3.10) — medidas localmente em 2026-12-22 com 21
+  partes reais do repo `Lumazini-Code/delta-supercon` (99,4 MB, 368.185
+  linhas); scripts em `/tmp/bench/bench{2..19}.py`. Nenhum número desta seção
+  vem de literatura: são medições próprias, reproduzíveis com aqueles scripts.
+- Documentação do Parquet sobre estatísticas por row group e column pruning —
+  https://arrow.apache.org/docs/python/parquet.html
+- Documentação do `snapshot_download` (`max_workers`) —
+  https://huggingface.co/docs/huggingface_hub/guides/download
