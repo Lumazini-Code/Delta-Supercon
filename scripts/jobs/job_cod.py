@@ -164,10 +164,28 @@ def infer_family(reduced):
     return "other"
 
 
-def fetch(url, timeout=120):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+def fetch(url, timeout=120, retries=4):
+    """GET com retry e backoff exponencial.
+
+    O servidor do COD derruba a conexao sob rajada (Connection reset by peer,
+    Connection refused, Remote end closed, IncompleteRead). Medido com 5 Jobs
+    x 8 threads = 40 conexoes simultaneas: 24-33 dos 101 anos falhavam por
+    Job, e os anos que falhavam eram DIFERENTES em cada Job (so 2 em comum de
+    59) — ou seja, e rate limit por rajada, nao ano quebrado. Sem retry, esses
+    anos ficam de fora da enumeracao e os ids deles nunca sao baixados.
+    """
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            last = e
+            if attempt == retries:
+                break
+            time.sleep(2 ** attempt)
+    raise last
 
 
 def enumerate_ids(limit=None, shard=(0, 1), sample=False, seed=42):
@@ -193,6 +211,9 @@ def enumerate_ids(limit=None, shard=(0, 1), sample=False, seed=42):
         except Exception as e:
             log.warning("ano %d falhou: %s", y, str(e)[:100])
             continue
+        # Pausa curta entre anos: 5 Jobs x 8 threads = 40 conexoes simultaneas
+        # ao mesmo servidor, e a rajada e o que dispara o rate limit.
+        time.sleep(0.3)
         for rec in d:
             fid = rec.get("file")
             if fid:
@@ -215,9 +236,13 @@ def enumerate_ids(limit=None, shard=(0, 1), sample=False, seed=42):
 
 
 def fetch_cif(cid):
-    """Baixa o CIF de um id. Devolve (id, texto) ou (id, None)."""
+    """Baixa o CIF de um id. Devolve (id, texto) ou (id, None).
+
+    Usa o fetch com retry: sob rajada o servidor derruba a conexao, e sem
+    retry o CIF vira falha definitiva (medido: 79 de 5000 na amostra).
+    """
     try:
-        raw = fetch(CIF_URL % cid, timeout=30)
+        raw = fetch(CIF_URL % cid, timeout=30, retries=3)
         return cid, raw.decode("utf-8", "replace")
     except Exception:
         return cid, None
