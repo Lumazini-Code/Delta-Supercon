@@ -858,6 +858,55 @@ existe.
 acima de `N_SOURCES` e viraram `?`. São as do `aflow_debye`, que não está em
 `SOURCE_PRIORITY`. Cosmético, mas vale corrigir na próxima.
 
+### 3.10.10 O dataset viewer do Hub quebrou com o merge (2026-12-22)
+
+Sintoma: a página do dataset no Hub abria sem tabela. O `is-valid` dizia
+`viewer: true` mas `statistics: false`, e o `first-rows` devolvia:
+
+    External: Scan size limit exceeded: attempted to read 1342798581 bytes,
+    limit is 300000000 bytes
+
+**Causa 1 — row group grande demais.** O `to_parquet` do pandas usa
+`row_group_size` default de 1.048.576 linhas. Com 1.468 bytes/linha isso dá
+~1,4 GB descomprimido por row group, 4,5x acima do limite de 300 MB do viewer.
+O arquivo não tem page index (`has_page_index: False`), então o viewer não
+consegue fazer random access e precisa ler o row group inteiro.
+
+| row group | linhas | bytes descomprimidos |
+|---|---:|---:|
+| 0 | 1.048.576 | 1,25 GB |
+| 1 | 1.048.576 | 1,33 GB |
+| 2 | 1.048.576 | 1,41 GB |
+| 3 | 571.980 | 0,87 GB |
+
+**Causa 2 — o viewer varria as 591 partes.** Sem frontmatter YAML no
+`README.md`, o viewer indexa todos os parquet do repo: reportava 13.391.856
+linhas (canonical + partes) em vez de 3.717.708.
+
+**Correção** (em `scripts/jobs/merge_datasets.py`):
+
+- escrita em blocos com `ParquetWriter` e `ROW_GROUP_ROWS = 20000` — cada row
+  group fica em ~24 MB descomprimido (medido: 37 MB no pior caso com 21 partes).
+  É o mesmo tamanho que o `ingest.py` usa nas partes (`CHUNK_ROWS`).
+- frontmatter no `render_readme`:
+
+      ---
+      configs:
+      - config_name: default
+        data_files:
+        - split: train
+          path: canonical.parquet
+      ---
+
+**Verificado depois do Job `6b2a97c3b24e6835cb5fae77`** (465 s, 186 row groups,
+1,05 GB): `is-valid` → `preview: true`, `size` → `num_rows: 3717708`,
+`first-rows` devolve 86 linhas com `formula_reduced`, `source` e `split`
+preenchidos.
+
+**Regressão:** o canonical anterior (do `job_consolidate.py`) tinha 437 row
+groups porque era escrito em blocos via `ParquetWriter` — o viewer funcionava.
+O merge trocou por um `to_parquet` único e quebrou.
+
 ## 4. Estado medido da última execução
 
 ```

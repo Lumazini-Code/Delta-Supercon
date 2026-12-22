@@ -106,6 +106,10 @@ DECISION_COLUMNS = ["formula_reduced", "source", "has_cif", "Tc_K",
 
 DOWNLOAD_WORKERS = 16
 ZSTD_LEVEL = 1
+# Linhas por row group na escrita do canonical. O default do pandas (1 Mi de
+# linhas) gera row groups de ~1,4 GB descomprimidos e o dataset viewer do Hub
+# recusa ler acima de 300 MB. 20 mil linhas dao ~24 MB por row group.
+ROW_GROUP_ROWS = 20000
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s",
@@ -530,11 +534,30 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
     log.info("gate failed=%s", failed)
 
     # ---- escrita ----
+    # Em blocos, nao num to_parquet unico. O default do pandas e 1.048.576
+    # linhas por row group; com 1.468 bytes/linha isso da ~1,4 GB descomprimido
+    # por row group, e o dataset viewer do Hub recusa ler acima de 300 MB
+    # ("Scan size limit exceeded"). Com ROW_GROUP_ROWS=20000 cada row group
+    # fica em ~24 MB. E o mesmo tamanho que o ingest.py usa nas partes.
     pq = out / "canonical.parquet"
     keep = [c for c in CANONICAL_COLUMNS if c in df.columns]
     df = df[keep]
-    df.to_parquet(pq, index=False, compression="zstd", compression_level=ZSTD_LEVEL)
-    log.info("parquet linhas=%d bytes=%d", len(df), pq.stat().st_size)
+    import pyarrow as pa
+    import pyarrow.parquet as pqw
+
+    writer = None
+    for i in range(0, len(df), ROW_GROUP_ROWS):
+        blk = df.iloc[i:i + ROW_GROUP_ROWS]
+        tbl = pa.Table.from_pandas(blk, preserve_index=False)
+        if writer is None:
+            writer = pqw.ParquetWriter(pq, tbl.schema, compression="zstd",
+                                       compression_level=ZSTD_LEVEL)
+        writer.write(tbl)
+    if writer is not None:
+        writer.close()
+    log.info("parquet linhas=%d bytes=%d row_groups=%d",
+             len(df), pq.stat().st_size,
+             pqw.ParquetFile(pq).metadata.num_row_groups)
 
     audit = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -577,9 +600,20 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
 
 
 def render_readme(audit):
-    L = ["# Delta-SuperCon — dataset canonico", "",
+    # O frontmatter YAML declara que o dataset e o canonical.parquet. Sem ele o
+    # dataset viewer do Hub varre TODOS os parquet do repo — inclusive as 591
+    # partes de parts/ — e reporta 13,4 M linhas em vez de 3,7 M.
+    L = ["---",
+         "configs:",
+         "- config_name: default",
+         "  data_files:",
+         "  - split: train",
+         "    path: canonical.parquet",
+         "---",
+         "",
+         "# Delta-SuperCon — dataset canonico", "",
          "Gerado em " + audit["generated_at"] + ".", "",
-         "Consolidado por coluna (job_merge.py): cada propriedade vem da fonte",
+         "Consolidado por coluna (merge_datasets.py): cada propriedade vem da fonte",
          "de maior prioridade que a tenha, nao de uma unica linha vencedora.",
          "", "## Fontes", "", "| fonte | linhas |", "|---|---|"]
     for k, v in audit["sources"].items():
