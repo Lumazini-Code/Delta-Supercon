@@ -1,0 +1,506 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "pandas",
+#   "pyarrow",
+#   "pymatgen",
+#   "huggingface_hub",
+#   "numpy",
+# ]
+# ///
+"""Ingere o COD (Crystallography Open Database) no dataset canonico.
+
+Fonte: https://www.crystallography.net/cod/ — 535.110 entradas, **CC0 / dominio
+publico** (ao contrario do ICSD, que e comercial). Sao CIFs **experimentais**
+(difracao de raio-X), nao DFT.
+
+O que o COD agrega: estrutura experimental em escala. As fontes atuais do
+canonical sao quase todas DFT relaxada; o COD traz a estrutura medida, com
+grupo espacial real, celula, R-factors, DOI e ano.
+
+O que o COD NAO tem: band_gap, e_above_hull, formation_energy, magmom — nada de
+DFT. Entra como fonte de estrutura + proveniencia, e o resto fica ausente (o
+gate reporta isso).
+
+## Como enumerar as entradas (medido 2026-12-22)
+
+NAO existe bulk download: todas as URLs `cod-cifs.tar.bz2` dao 404. A API
+`/cod/result?format=json` trunca acima de ~6 MB (JSON invalido) e ignora
+`offset`/`page`/`start` — devolve sempre os mesmos 80 registros. O caminho que
+funciona e `result.php?year=YYYY&format=json`, que devolve TODAS as entradas
+daquele ano: somando 101 anos (1920-2026) da **527.589 entradas** em 192 s.
+
+A diferenca para as 535.110 do site e o filtro padrao do COD, que exclui
+`method = theoretical` e duplicatas (`duplicateof IS NULL`). E o que queremos:
+estrutura experimental.
+
+Depois de enumerar, o CIF de cada entrada vem de `/cod/<id>.cif`. Medido:
+8,6 CIF/s com 8 threads (1,3 com 1; 6,2 com 16 — degrada acima de 8).
+
+## Mapeamento para o canonico
+
+    formula_reduced   <- _chemical_formula_sum (via pymatgen)
+    structure_cif     <- o proprio CIF
+    spacegroup        <- _symmetry_Int_Tables_number (ou H-M via pymatgen)
+    source            <- "cod"
+    source_id         <- o id do COD
+
+Uso (dentro do Job):
+    python job_cod.py --limit 5000
+    python job_cod.py --shard 0/8 --skip-existing
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import re
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+REPO = "Lumazini-Code/delta-supercon"
+SOURCE = "cod"
+VERSION = "cod-2026-12-22"
+UA = {"User-Agent": "delta-supercon/0.1 (cod ingest)"}
+
+BASE = "https://www.crystallography.net/cod/"
+YEAR_URL = BASE + "result.php?year=%d&format=json"
+CIF_URL = BASE + "%s.cif"
+
+YEARS = list(range(1920, 2027))
+WORKERS = 8          # medido: 8 threads = 8,6 CIF/s; 16 degrada
+WINDOW = 20000
+
+PROPERTIES = [
+    "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
+    "formation_energy", "bulk_modulus", "shear_modulus", "eps_static",
+    "magmom", "phonon_freq", "spacegroup", "structure_cif",
+]
+NUMERIC_PROPS = {
+    "band_gap", "e_above_hull", "debye_T", "formation_energy", "bulk_modulus",
+    "shear_modulus", "eps_static", "magmom", "DOS_EF", "lambda", "omega_log",
+    "phonon_freq",
+}
+CANONICAL_COLUMNS = [
+    "material_id", "source", "source_version", "source_hash", "formula_reduced",
+    "spacegroup", "structure_cif", "has_cif", "family", "is_organic", "label_state", "Tc_K",
+    "Tc_std", "n_measurements", "Tc_censoring_L", "pressure_GPa",
+    "pressure_state", "DOS_EF", "lambda", "omega_log", "debye_T",
+    "e_above_hull", "band_gap", "missingness_mask", "quality_tier", "tc_flags",
+    "n_structures", "split", "family_holdout", "also_in", "formation_energy",
+    "bulk_modulus", "shear_modulus", "eps_static", "magmom", "phonon_freq",
+    "prop_sources",
+]
+HEAVY_FERMION_ELEMS = {"Ce", "Yb", "U", "Np", "Pu", "Pr", "Tm", "Sm", "Ho", "Er"}
+_ELEM_RE = re.compile(r"([A-Z][a-z]?)([0-9]*\.?[0-9]*)")
+_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z])[xX](?![a-z])")
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s",
+                    stream=sys.stderr)
+log = logging.getLogger("cod")
+
+
+def reduce_formula(formula):
+    """Formula reduzida via pymatgen; None se invalida ou com placeholder."""
+    if not isinstance(formula, str):
+        return None
+    f = formula.strip()
+    if not f or _PLACEHOLDER_RE.search(f):
+        return None
+    try:
+        from pymatgen.core import Composition
+        comp = Composition(f)
+        if not comp or any(a <= 0 for a in comp.values()):
+            return None
+        if "X" in {str(e.symbol) for e in comp.elements}:
+            return None
+        return comp.reduced_formula
+    except Exception:
+        return None
+
+
+def formula_elements(reduced):
+    return {m.group(1) for m in _ELEM_RE.finditer(reduced)}
+
+
+def is_organic_formula(reduced):
+    """Organico = tem C e H na formula.
+
+    A regra antiga classificava qualquer formula com O como "oxide", o que
+    pegava 2.750 organicos nesta fonte (68% dos organicos do COD) e os
+    misturava com oxidos inorganicos no split estratificado.
+    """
+    elems = formula_elements(reduced)
+    return "C" in elems and "H" in elems
+
+
+def infer_family(reduced):
+    elems = formula_elements(reduced)
+    if "Mo" in elems and ({"S", "Se", "Te"} & elems):
+        return "chevrel"
+    if "Cu" in elems and "O" in elems:
+        return "cuprate"
+    if "Fe" in elems and ({"As", "Se"} & elems):
+        return "ferrite"
+    if elems & HEAVY_FERMION_ELEMS:
+        return "heavy_fermion"
+    # Organico vem ANTES de carbon e oxide: a regra antiga de carbon pegava
+    # 1.545 organicos (C sem O, <=3 elementos) e a de oxide pegava 2.112.
+    if "C" in elems and "H" in elems:
+        return "organic"
+    if "C" in elems and not ({"O"} & elems) and len(elems) <= 3:
+        return "carbon"
+    if "O" in elems:
+        return "oxide"
+    return "other"
+
+
+def fetch(url, timeout=120):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def enumerate_ids(limit=None, shard=(0, 1), sample=False, seed=42):
+    """Enumera os ids do COD somando os anos.
+
+    `result.php?year=YYYY&format=json` devolve todas as entradas do ano; a API
+    `/result` normal trunca em ~6 MB e ignora paginacao. Somando 101 anos dao
+    527.589 entradas (o site diz 535.110; a diferenca e o filtro padrao que
+    exclui theoretical e duplicatas).
+
+    `sample=True` embaralha antes de cortar em `limit`. Sem isso o corte pega
+    os primeiros ids da lista ordenada, que sao os mais antigos do COD (anos
+    1920-1980) — e a literatura antiga tem mais CIF com ocupacao parcial e
+    simetria mal descrita, o que enviesa a medicao de novidade.
+    """
+    shard_i, shard_n = shard
+    ids = []
+    t0 = time.monotonic()
+    for y in YEARS:
+        try:
+            raw = fetch(YEAR_URL % y, timeout=180)
+            d = json.loads(raw)
+        except Exception as e:
+            log.warning("ano %d falhou: %s", y, str(e)[:100])
+            continue
+        for rec in d:
+            fid = rec.get("file")
+            if fid:
+                ids.append(str(fid))
+        if len(ids) % 50000 < 30000:
+            log.info("enumerado ano=%d total=%d %.0fs", y, len(ids),
+                     time.monotonic() - t0)
+    ids = sorted(set(ids))
+    log.info("ids unicos=%d em %.0fs", len(ids), time.monotonic() - t0)
+    ids = ids[shard_i::shard_n]
+    if sample:
+        import random
+        rnd = random.Random(seed)
+        rnd.shuffle(ids)
+        log.info("amostra aleatoria seed=%d", seed)
+    if limit:
+        ids = ids[:limit]
+    log.info("shard %d/%d -> %d ids", shard_i, shard_n, len(ids))
+    return ids
+
+
+def fetch_cif(cid):
+    """Baixa o CIF de um id. Devolve (id, texto) ou (id, None)."""
+    try:
+        raw = fetch(CIF_URL % cid, timeout=30)
+        return cid, raw.decode("utf-8", "replace")
+    except Exception:
+        return cid, None
+
+
+def parse_cif(cid, text):
+    """Extrai formula e grupo espacial do CIF.
+
+    O CIF do COD traz `_chemical_formula_sum` com espacos
+    ('C5 H17 Al N2 O8 P2') e `_symmetry_Int_Tables_number` quando ha simetria.
+    Nem todo CIF traz o numero: medido em 5 entradas, 2 so tinham o simbolo
+    H-M. Nesse caso o pymatgen resolve (`get_space_group_info` devolve o
+    numero), ao custo de parsear a estrutura.
+    """
+    if not text:
+        return None
+    formula = None
+    sg = ""
+    for line in text.splitlines():
+        s = line.strip()
+        # A linha pode vir so com a chave, sem valor (CIF malformado): split
+        # devolve 1 elemento e [1] levanta IndexError, que derrubou o Job.
+        parts = s.split(None, 1)
+        if len(parts) < 2:
+            continue
+        if parts[0] == "_chemical_formula_sum":
+            formula = parts[1].strip().strip("'\"")
+        elif parts[0] == "_symmetry_Int_Tables_number":
+            sg = parts[1].strip().strip("'\"")
+    red = reduce_formula(formula)
+    if not red:
+        return None
+    if not sg:
+        try:
+            from pymatgen.core import Structure
+            st = Structure.from_str(text, fmt="cif")
+            sg = str(st.get_space_group_info()[1])
+        except Exception:
+            sg = ""
+    return {
+        "formula_reduced": red,
+        "spacegroup": sg,
+        "structure_cif": text,
+        "source_id": cid,
+    }
+
+
+def build_rows(ids, workers=WORKERS):
+    rows = []
+    fail = 0
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for i, (cid, text) in enumerate(ex.map(fetch_cif, ids)):
+            if text is None:
+                fail += 1
+                continue
+            # Um CIF malformado nao pode derrubar o Job inteiro: o parse fica
+            # isolado por entrada e a falha e contada, nao propagada.
+            try:
+                r = parse_cif(cid, text)
+            except Exception as e:
+                log.warning("parse falhou id=%s err=%s", cid, str(e)[:100])
+                fail += 1
+                continue
+            if r is None:
+                fail += 1
+                continue
+            rows.append(r)
+            if (i + 1) % 2000 == 0:
+                log.info("cif %d/%d ok=%d fail=%d %.0fs", i + 1, len(ids),
+                         len(rows), fail, time.monotonic() - t0)
+    log.info("cif concluido ok=%d fail=%d em %.0fs", len(rows), fail,
+             time.monotonic() - t0)
+    return pd.DataFrame(rows)
+
+
+def empty_frame(n):
+    df = pd.DataFrame(index=range(n))
+    numeric = NUMERIC_PROPS | {"Tc_K", "Tc_std", "Tc_censoring_L",
+                               "pressure_GPa", "n_measurements",
+                               "n_structures", "missingness_mask"}
+    for c in CANONICAL_COLUMNS:
+        df[c] = np.nan if c in numeric else ""
+    df["family_holdout"] = False
+    return df
+
+
+def finalize(df, sha):
+    df = df.copy()
+    df["source"] = SOURCE
+    df["source_version"] = VERSION
+    df["source_hash"] = sha
+    df["formula_reduced"] = df["formula_reduced"].astype(str)
+    df = df[df["formula_reduced"].str.len() > 0].copy()
+    df = df[df["formula_reduced"] != "nan"].copy()
+
+    df["family"] = df["formula_reduced"].map(infer_family)
+    df["is_organic"] = df["formula_reduced"].map(is_organic_formula)
+    df["label_state"] = "unidentified"
+    df["Tc_K"] = np.nan
+    df["Tc_std"] = 0.0
+    df["n_measurements"] = 0
+    df["Tc_censoring_L"] = np.nan
+    df["pressure_GPa"] = np.nan
+    df["pressure_state"] = "absent"
+    has_struct = df["structure_cif"].astype(str).str.len() > 0
+    df["has_cif"] = has_struct.astype(bool)
+    df["n_structures"] = np.where(has_struct, 1, 0)
+    df["material_id"] = [
+        hashlib.sha1((SOURCE + "|" + f).encode()).hexdigest()[:16]
+        for f in df["formula_reduced"]
+    ]
+
+    def mask(row):
+        m = 0
+        for i, prop in enumerate(PROPERTIES):
+            v = row.get(prop)
+            if v is None:
+                continue
+            if isinstance(v, float) and np.isnan(v):
+                continue
+            if isinstance(v, str) and not v.strip():
+                continue
+            m |= 1 << i
+        return m
+
+    df["missingness_mask"] = [mask(r) for r in df.to_dict(orient="records")]
+
+    def tier(row):
+        hs = isinstance(row.get("structure_cif"), str) and bool(row["structure_cif"].strip())
+        n = sum(1 for p_ in ("band_gap", "e_above_hull", "debye_T",
+                             "formation_energy", "bulk_modulus")
+                if pd.notna(row.get(p_)))
+        if hs and n >= 3:
+            return "A"
+        if hs:
+            return "B"
+        if n >= 1:
+            return "C"
+        return "D"
+
+    df["quality_tier"] = [tier(r) for r in df.to_dict(orient="records")]
+    df["tc_flags"] = ""
+    df["split"] = ""
+    df["also_in"] = ""
+    df["prop_sources"] = ""
+    df["family_holdout"] = False
+    for c in CANONICAL_COLUMNS:
+        if c not in df.columns:
+            df[c] = np.nan if c in NUMERIC_PROPS else ""
+    return df[CANONICAL_COLUMNS]
+
+
+class BatchUploader:
+    """Acumula partes e envia varias por commit (limite de 256 commits/hora)."""
+
+    def __init__(self, repo, prefix, batch_size=1):
+        self.repo = repo
+        self.prefix = prefix
+        self.batch_size = batch_size
+        self.pending = []
+        self.dir = Path("/tmp/parts")
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.sent = 0
+
+    def add(self, df, name):
+        p = self.dir / name
+        df.to_parquet(p, index=False, compression="zstd", compression_level=1)
+        self.pending.append((p, self.prefix + "/" + name, len(df)))
+        log.info("parte pronta %s linhas=%d bytes=%d (lote %d/%d)",
+                 name, len(df), p.stat().st_size, len(self.pending),
+                 self.batch_size)
+        if len(self.pending) >= self.batch_size:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        from huggingface_hub import CommitOperationAdd, HfApi
+
+        ops = [CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(p))
+               for p, repo_path, _ in self.pending]
+        api = HfApi()
+        for attempt in range(1, 5):
+            try:
+                api.create_commit(repo_id=self.repo, repo_type="dataset",
+                                  operations=ops,
+                                  commit_message="ingest " + self.prefix + ": "
+                                                 + str(len(ops)) + " partes")
+                break
+            except Exception as e:
+                msg = str(e)
+                if "rate limit" in msg.lower():
+                    log.warning("rate limit de commits; esperando 15 min")
+                    time.sleep(900)
+                    continue
+                log.warning("commit falhou tentativa=%d err=%s", attempt,
+                            msg[:150])
+                if attempt == 4:
+                    raise
+                time.sleep(10 * attempt)
+        for p, repo_path, n in self.pending:
+            log.info("enviado %s linhas=%d", repo_path, n)
+            p.unlink(missing_ok=True)
+        self.sent += len(self.pending)
+        self.pending = []
+
+
+def _part_exists(repo, path_in_repo):
+    from huggingface_hub import HfApi
+
+    try:
+        info = HfApi().get_paths_info(repo_id=repo, paths=[path_in_repo],
+                                      repo_type="dataset")
+        return bool(info)
+    except Exception as e:
+        log.warning("checagem de parte falhou path=%s err=%s", path_in_repo,
+                    str(e)[:100])
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=None,
+                    help="max entradas (teste)")
+    ap.add_argument("--window", type=int, default=WINDOW,
+                    help="linhas por janela; cada janela vira um commit")
+    ap.add_argument("--shard", default="0/1",
+                    help="fatia i/n dos ids, ex: 0/8")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="pula janelas que ja existem no Hub (retomada)")
+    ap.add_argument("--workers", type=int, default=WORKERS,
+                    help="threads de download de CIF (8 e o teto medido)")
+    ap.add_argument("--sample", action="store_true",
+                    help="embaralha os ids antes do --limit (amostra aleatoria)")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--repo", default=REPO)
+    args = ap.parse_args()
+
+    t0 = time.monotonic()
+    shard_i, shard_n = (int(x) for x in args.shard.split("/"))
+    if not (0 <= shard_i < shard_n):
+        log.error("shard invalido %s", args.shard)
+        return 2
+    log.info("inicio cod limit=%s window=%d shard=%d/%d workers=%d",
+             args.limit, args.window, shard_i, shard_n, args.workers)
+
+    sha = hashlib.sha256((VERSION + "|" + BASE).encode()).hexdigest()
+    up = BatchUploader(args.repo, "parts/" + SOURCE, batch_size=1)
+
+    ids = enumerate_ids(limit=args.limit, shard=(shard_i, shard_n),
+                        sample=args.sample, seed=args.seed)
+    if not ids:
+        log.error("nenhum id enumerado")
+        return 1
+
+    win = 0
+    total = 0
+    for i in range(0, len(ids), args.window):
+        chunk = ids[i:i + args.window]
+        name = "part-" + format(win, "04d") + ".parquet"
+        path_in_repo = "parts/" + SOURCE + "/" + name
+        if args.skip_existing and _part_exists(args.repo, path_in_repo):
+            log.info("janela ja existe, pulando %s", name)
+            win += 1
+            continue
+        df = build_rows(chunk, workers=args.workers)
+        if df.empty:
+            log.warning("janela vazia %s", name)
+            win += 1
+            continue
+        df = finalize(df, sha)
+        up.add(df, name)
+        total += len(df)
+        win += 1
+        log.info("janela %d concluida linhas=%d total=%d %.0fs",
+                 win, len(df), total, time.monotonic() - t0)
+
+    up.flush()
+    log.info("fim cod janelas=%d linhas=%d partes_enviadas=%d em %.0fs",
+             win, total, up.sent, time.monotonic() - t0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

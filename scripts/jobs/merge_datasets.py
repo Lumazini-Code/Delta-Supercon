@@ -78,7 +78,7 @@ NUMERIC_PROPS = [
 ]
 CANONICAL_COLUMNS = [
     "material_id", "source", "source_version", "source_hash", "formula_reduced",
-    "spacegroup", "structure_cif", "has_cif", "family", "label_state", "Tc_K",
+    "spacegroup", "structure_cif", "has_cif", "family", "is_organic", "label_state", "Tc_K",
     "Tc_std", "n_measurements", "Tc_censoring_L", "pressure_GPa",
     "pressure_state", "DOS_EF", "lambda", "omega_log", "debye_T",
     "e_above_hull", "band_gap", "missingness_mask", "quality_tier", "tc_flags",
@@ -96,6 +96,9 @@ SOURCE_PRIORITY = {
     "jarvis_dft": 4, "aflow": 5, "gnome": 6, "omat24": 7,
     "3dsc_mp": 8, "3dsc_icsd": 9, "foundry_superconductivity": 10,
     "supercon_mdr": 11, "matbench_phonons": 12,
+    # cod e experimental (CIF medido), nao DFT: entra depois das bases de DFT
+    # para nao sobrescrever propriedade calculada, mas antes de nada.
+    "cod": 13, "aflow_debye": 14,
 }
 DEFAULT_PRIORITY = 99
 N_SOURCES = 16          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
@@ -140,6 +143,17 @@ def formula_elements(reduced):
     return {m.group(1) for m in _ELEM_RE.finditer(reduced)}
 
 
+def is_organic_formula(reduced):
+    """Organico = tem C e H na formula.
+
+    A regra antiga classificava qualquer formula com O como "oxide", o que
+    pegava 2.112 organicos no canonical (acucares, acidos carboxilicos,
+    esteres) e os misturava com oxidos inorganicos no split estratificado.
+    """
+    elems = formula_elements(reduced)
+    return "C" in elems and "H" in elems
+
+
 def infer_family(reduced):
     elems = formula_elements(reduced)
     if "Mo" in elems and ({"S", "Se", "Te"} & elems):
@@ -150,6 +164,10 @@ def infer_family(reduced):
         return "ferrite"
     if elems & HEAVY_FERMION_ELEMS:
         return "heavy_fermion"
+    # Organico vem ANTES de carbon e oxide: a regra antiga de carbon pegava
+    # 1.545 organicos (C sem O, <=3 elementos) e a de oxide pegava 2.112.
+    if "C" in elems and "H" in elems:
+        return "organic"
     if "C" in elems and not ({"O"} & elems) and len(elems) <= 3:
         return "carbon"
     if "O" in elems:
@@ -462,6 +480,7 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
 
     # ---- familia, material_id, mascara, tier ----
     df["family"] = df["formula_reduced"].map(infer_family)
+    df["is_organic"] = df["formula_reduced"].map(is_organic_formula)
     df["material_id"] = [
         hashlib.sha1(("delta|" + f).encode()).hexdigest()[:16]
         for f in df["formula_reduced"]]
