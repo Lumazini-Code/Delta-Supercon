@@ -515,6 +515,42 @@ bloqueio durar**. As opcoes, em ordem de custo:
 **O que ja esta no Hub nao se perde**: 18 janelas do `nspecies=1` (36 mil
 linhas, 96% com CIF) e o `nspecies=4` completo (8.185 linhas, 100%).
 
+### PENDENCIA: retomar o AFLOW quando o bloqueio expirar
+
+**Tentar novamente em outro dia.** O servidor do AFLOW (`152.3.67.67`) recusa
+conexoes dos IPs da AWS usados pelos HF Jobs desde 2026-12-21 ~21:00 UTC.
+
+Estado no momento em que o bloqueio foi confirmado (2026-12-22 01:50 UTC):
+
+```
+aflow.org            ip=152.3.67.67   FALHOU 25.1s  <urlopen error timed out>
+aflowlib.duke.edu    ip=152.3.67.67   FALHOU 25.0s  <urlopen error timed out>
+aflowlib.org         ip=152.3.67.67   FALHOU 25.0s  <urlopen error timed out>
+huggingface.co       ip=10.0.245.97   OK 32101 bytes 0.0s
+```
+
+O DNS resolve e o Hugging Face responde na mesma execucao, entao a rede do Job
+esta boa: o bloqueio e por IP de origem. Do host do usuario o servidor responde
+normalmente, o que confirma que nao e bloqueio de conta nem de chave.
+
+**Como retomar**: rodar `scripts/net_test.py` em um Job. Se `aflow.org` voltar a
+responder OK, seguir com `scripts/job_aflow.py` — ele ja usa o metodo novo
+(positions_fractional, sem baixar CIF) e fatia paginas com `--shard i/n`.
+
+Pendente de ingestao quando liberar:
+
+| nspecies | entradas | paginas (~64) | tempo a 0,0585 s/entrada |
+|---|---|---|---|
+| 1 | 40.643 | ~635 | ~40 min |
+| 2 | 351.136 | ~5.500 | ~5,7 h |
+| 3 | ~3 M | ~47.000 | ~49 h |
+| 4 | 8.185 | ~128 | ~8 min |
+
+O `nspecies=4` ja foi ingerido com o metodo antigo (8.185 linhas, 100% de CIF),
+mas as partes usam nome diferente (`aflow-ns4-s0of1-part-0000.parquet`) e por
+isso nao entraram no canonico consolidado — o consolidador so le o que o script
+novo nomeia. Reprocessar com o metodo novo resolve e ainda melhora a qualidade.
+
 ## 3.8.2 Método de paralelização (para fontes de payload pequeno)
 
 O gargalo dos Jobs não é rede nem disco: é o parse por material
