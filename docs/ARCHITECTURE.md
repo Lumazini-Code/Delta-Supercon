@@ -7,26 +7,37 @@ fonte, está marcado.
 
 ## 0. O fato que decide a arquitetura: a torre de física está vazia
 
-O plano (`PROJECT.md`) desenha um two-tower com a torre 2 recebendo DOS(E_F),
+O plano (`docs/PROJECT.md`) desenha um two-tower com a torre 2 recebendo DOS(E_F),
 λ, ω_log, Debye, hull, banda e fônons. O dataset montado mostra outra coisa:
 
-| propriedade | preenchimento |
+| propriedade | preenchimento (2026-12-22, 3.723.512 linhas) |
 |---|---|
-| `lambda`, `omega_log`, `DOS_EF`, `phonon_freq` | **0%** |
-| `debye_T` | 4,8% |
-| `formation_energy` | 11,6% |
-| `band_gap`, `e_above_hull` | 32,8% |
-| `spacegroup` | 40,7% |
-| `structure_cif` | 31,2% (5.759 de 18.470) |
+| `lambda`, `omega_log`, `DOS_EF` | **0%** |
+| `phonon_freq` | 0,03% |
+| `debye_T` | 0,13% |
+| `bulk_modulus`, `shear_modulus` | 0,66% |
+| `eps_static` | 1,19% |
+| `band_gap` | 90,1% |
+| `magmom` | 79,9% |
+| `e_above_hull` | 99,4% |
+| `formation_energy` | 99,5% |
+| `spacegroup`, `structure_cif` | 100% |
+
+> **Nota (2026-12-22):** a tabela original desta seção era da execução local de
+> 2026-12-21 (18.470 linhas, 5.759 com estrutura). O canonical no Hub tem
+> 3.723.512 linhas e 100% de `structure_cif` — a conclusão sobre a torre de
+> física **continua válida** (`lambda`, `omega_log` e `DOS_EF` seguem em 0%),
+> mas o resto do preenchimento mudou muito.
 
 Consequências diretas:
 
-- **Não existe hoje um two-tower treinável.** A torre 2 não tem entrada. Um
-  modelo que só vê `band_gap` e `e_above_hull` em 32% das linhas não é "torre
-  de física", é um modelo tabular esparso.
+- **Não existe hoje um two-tower treinável.** A torre 2 não tem entrada: sem
+  `lambda`, `omega_log` e `DOS_EF`, o que sobra é o conjunto DFT esparso
+  {band_gap, e_above_hull, formation_energy, debye_T, módulos elásticos,
+  magmom} — um modelo tabular esparso, não uma "torre de física".
 - **O alinhamento contrastivo entre torres não tem par.** Ele exige
-  (estrutura, propriedades) do mesmo material; só 5.759 materiais têm estrutura,
-  e deles só uma fração tem propriedades DFT.
+  (estrutura, propriedades) do mesmo material. Hoje há 3.723.512 estruturas
+  (100% com CIF), mas `lambda`/`omega_log`/`DOS_EF` continuam em 0%.
 - **A decisão de arquitetura é, antes de tudo, uma decisão de dados**: ou se
   calcula λ/ω_log/DOS(E_F) para um subconjunto (DFPT, caro), ou se aceita que a
   "física" disponível é o conjunto {band_gap, e_above_hull, formation_energy,
@@ -56,14 +67,13 @@ aponta onde o primeiro mudaria a decisão.
 
 ### Por que o SSL não paga aqui
 
-- SSL precisa de volume: 100 mil+ estruturas não rotuladas. Temos **5.759** com
-  estrutura. CGCNN original foi treinado do zero em ~10 mil estruturas — ou
-  seja, estamos na faixa em que treinar do zero é normal, não onde pré-treino
-  desbloqueia algo.
+- SSL precisa de volume: 100 mil+ estruturas não rotuladas. Hoje temos
+  **3.723.512** com estrutura (100% com CIF) — o volume deixou de ser o
+  impedimento; o que falta é rótulo de física (λ, ω_log, DOS(E_F) em 0%).
 - O mascaramento de propriedades (a ideia da Fase 1) só pode mascarar o que
-  existe: `band_gap` e `e_above_hull` em 32% das linhas. Mascarar 32% de duas
-  colunas não gera representação.
-- O padrão de ausência é MNAR (o próprio `PROJECT.md` §2.1 avisa): o token
+  existe: `band_gap` em 90% e `e_above_hull` em 99,4% das linhas. Ainda assim,
+  mascarar duas colunas não gera representação de física.
+- O padrão de ausência é MNAR (o próprio `docs/PROJECT.md` §2.1 avisa): o token
   "ausente" vira atalho de família. SSL sobre dados MNAR aprende o atalho mais
   rápido que a física.
 
@@ -81,8 +91,8 @@ aponta onde o primeiro mudaria a decisão.
    elásticos, `magmom`). É o resultado do SPMat aplicado ao nosso caso: o
    encoder aprende física porque é forçado a prever física, não porque
    reconstrói a entrada.
-3. **SSL só como auxiliar**, se sobrar: loss contrastiva estrutura↔propriedades
-   sobre os 5.759 pares, com peso pequeno. Não como fase 1 isolada.
+3. **SSL só como auxiliar**, se sobrar: loss contrastiva estrutura↔propriedades,
+   com peso pequeno. Não como fase 1 isolada.
 
 ## 2. Arquiteturas candidatas
 
@@ -103,24 +113,22 @@ capacidade, não dados. **E** fica bloqueado até existir λ/ω_log/DOS.
 
 - A é o piso: se um CGCNN de 1–2 M não supera o baseline tabular (GBM sobre
   escalares) e o só-composição, o problema é o descritor, não a arquitetura
-  (é a ordem do `PROJECT.md` §9, itens 2–4).
+  (é a ordem do `docs/PROJECT.md` §9, itens 2–4).
 - C é o teto prático: se C não supera A, o gargalo é o rótulo (Tc ruidoso,
   censura, família), não o encoder.
 
 ## 3. Quantidade de parâmetros
 
 - **Regra prática**: do zero, ~100–1000 amostras por parâmetro para não
-  decorar. Com 5.759 estruturas, isso dá **~6 k a 60 k parâmetros** para o
-  encoder se ele for treinado do zero em cima de estrutura — mas CGCNN com
-  1–2 M funciona porque compartilha pesos entre átomos (o número efetivo de
-  parâmetros por átomo é pequeno) e porque o grafo é invariante a permutação.
+  decorar. Com 3,7 M estruturas, o teto deixa de ser o número de amostras —
+  mas o número de **rótulos de Tc** (18.077) continua sendo o limite real.
 - **CGCNN de referência**: `atom_fea_len=64`, `n_conv=3`, `h_fea_len=128`
   (confirmado no código). É a faixa de 1–2 M.
 - **MACE-MP-0**: 2 M (submissão original) a 16 M (variante que fez F1 0,64 no
   Matbench Discovery).
 - **Cabeças**: pequenas. MLP de 2 camadas 256→128 por propriedade, ~50 k
   parâmetros cada. A torre de física (se existir) é um MLP de 0,1–0,5 M.
-- **Não passar de ~5 M no total** enquanto o dataset for 18 mil linhas. Acima
+- **Não passar de ~5 M no total** enquanto houver 18 mil rótulos de Tc. Acima
   disso, o risco de decorar família é maior que o ganho.
 
 ## 4. Quais features devem ser alvo da loss
@@ -146,7 +154,7 @@ Estes são os que dão sinal hoje, porque têm 5–32% de preenchimento:
 
 Cada um com **NLL gaussiana heteroscedástica** (prevê μ e log σ), piso em σ e
 clipping de log σ — sem isso a NLL é minimizada inflando σ sem aprender nada
-(`PROJECT.md` §4).
+(`docs/PROJECT.md` §4).
 
 ### Alvo de classificação
 
@@ -254,7 +262,8 @@ clipping de log σ — sem isso a NLL é minimizada inflando σ sem aprender nad
 A alternativa era discretizar Tc em faixas (baixa < 10 K, média 10–77 K, alta
 ≥ 77 K) e treinar um classificador. É o que Wang et al. 2025 (Appl. Phys. A
 131, 622) fazem no SuperCon: 91% de F1 com random forest usando só a fórmula
-química. Medido no nosso dataset (14.069 supercondutores com Tc):
+química. Medido no dataset da execução de 2026-12-21 (14.069 supercondutores
+com Tc; hoje são 14.183):
 
 | faixa | n | fração cuprate |
 |---|---|---|
@@ -267,7 +276,7 @@ Por que não serve como alvo principal:
 1. **A faixa "alta" é um detector de cuprato.** 1.591 de 1.603 são cuprates.
    Um baseline trivial "cuprate ⇒ alta" já dá acurácia 0,578 e F1 macro 0,435;
    "maioria por família" dá 0,755 e 0,531. O classificador aprende família, que
-   é exatamente o atalho que o projeto existe para evitar (PROJECT.md §1). O
+   é exatamente o atalho que o projeto existe para evitar (docs/PROJECT.md §1). O
    F1 de 91% da literatura é provavelmente inflado por isso e por split
    aleatório com fórmulas duplicadas.
 2. **Joga fora a censura.** 1.495 `confirmed_non_sc` têm `L` (mediana 2,0 K;
@@ -278,7 +287,7 @@ Por que não serve como alvo principal:
 3. **Corta a distribuição no ponto mais denso.** Quantis de Tc: 10% 1,5 K;
    25% 3,6 K; 50% 11,0 K; 75% 36,9 K; 90% 80,0 K. A mediana (11 K) cai em cima
    do limite de 10 K; 57 amostras têm Tc exatamente 10 K e 31 exatamente 77 K.
-4. **Quebra a pergunta inversa e o perfil esperado** (PROJECT.md §6): "que
+4. **Quebra a pergunta inversa e o perfil esperado** (docs/PROJECT.md §6): "que
    perfil físico tem um material com Tc = 45 K" não se responde com 3 classes.
 5. **Quebra a comparação com Allen–Dynes**, que devolve Tc contínuo.
 6. **A métrica esconde o erro.** Prever 76 K para 78 K é erro de fronteira, não
@@ -363,7 +372,8 @@ Literatura (verificada por `web_search` em 2026-12-21):
 
 Dados do próprio projeto:
 
-- `data/processed/audit.json` — taxas de preenchimento, contagens, gate
-  (execução de 2026-12-21, 18.470 linhas).
+- `audit.json` do repo no Hub — taxas de preenchimento, contagens, gate
+  (execução de 2026-12-22, 3.723.512 linhas). O `data/processed/audit.json`
+  local é da execução antiga (18.470 linhas).
 - `data/raw/RAW.md` — proveniência e hash de cada fonte baixada.
-- `DATASETS.md` — levantamento das fontes e regras de curadoria.
+- `docs/DATASETS.md` — levantamento das fontes e regras de curadoria.

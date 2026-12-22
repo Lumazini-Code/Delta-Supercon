@@ -1,13 +1,13 @@
 # Montagem do dataset canônico — problemas e pendências
 
-Registro do que apareceu ao escrever e rodar `scripts/build_dataset.py`, e dos
-métodos discutidos no `DATASETS.md` / `PROJECT.md` que **ainda não** estão no
+Registro do que apareceu ao escrever e rodar `scripts/data/build_dataset.py`, e dos
+métodos discutidos no `docs/DATASETS.md` / `docs/PROJECT.md` que **ainda não** estão no
 código. Serve para o próximo agente não redescobrir as armadilhas nem refazer a
 discussão.
 
 ## 1. O que o script faz hoje
 
-Pipeline em `scripts/build_dataset.py`, na ordem do `DATASETS.md` §5.5:
+Pipeline em `scripts/data/build_dataset.py`, na ordem do `docs/DATASETS.md` §5.5:
 
 1. Ingestão com SHA-256 e versão por fonte (SuperCon MDR, 3DSC_MP + CIFs,
    Foundry/Stanev).
@@ -127,7 +127,7 @@ reproduzível); versiona-se só `audit.json`, `README.md` (card) e
 
 ## 3. Métodos discutidos e ainda não escritos
 
-Em ordem de impacto no plano do `PROJECT.md`.
+Em ordem de impacto no plano do `docs/PROJECT.md`.
 
 ### 3.1 Bloqueantes da torre de física
 
@@ -478,7 +478,7 @@ Depois de varias rajadas, o servidor do AFLOW passou a **recusar conexoes dos
 IPs da AWS** usados pelos HF Jobs. O sintoma e `Connection timed out` (Errno
 110) em todas as tentativas, nao `DB Fail` nem HTTP 500.
 
-Teste de dentro de um Job (`scripts/net_test.py`):
+Teste de dentro de um Job (`scripts/tests/net_test.py`):
 
 ```
 aflow.org            ip=152.3.67.67   FALHOU 25.1s  <urlopen error timed out>
@@ -533,8 +533,8 @@ O DNS resolve e o Hugging Face responde na mesma execucao, entao a rede do Job
 esta boa: o bloqueio e por IP de origem. Do host do usuario o servidor responde
 normalmente, o que confirma que nao e bloqueio de conta nem de chave.
 
-**Como retomar**: rodar `scripts/net_test.py` em um Job. Se `aflow.org` voltar a
-responder OK, seguir com `scripts/job_aflow.py` — ele ja usa o metodo novo
+**Como retomar**: rodar `scripts/tests/net_test.py` em um Job. Se `aflow.org` voltar a
+responder OK, seguir com `scripts/jobs/job_aflow.py` — ele ja usa o metodo novo
 (positions_fractional, sem baixar CIF) e fatia paginas com `--shard i/n`.
 
 Pendente de ingestao quando liberar:
@@ -597,9 +597,9 @@ O dataset real não passa pela máquina local: cada fonte é ingerida por um
 **HF Job** que baixa da origem, normaliza e escreve as partes no repo
 `Lumazini-Code/delta-supercon` via API. A consolidação é outro Job.
 
-- `scripts/job_ingest.py` — uma fonte por Job (`--source`), partes de 20 mil
+- `scripts/jobs/job_ingest.py` — uma fonte por Job (`--source`), partes de 20 mil
   linhas em `parts/<fonte>/part-NNNN.parquet`.
-- `scripts/job_consolidate.py` — lê as partes, deduplica por fórmula, resolve
+- `scripts/jobs/merge_datasets.py` — lê as partes, deduplica por fórmula, resolve
   rótulo, gera splits e gate, publica `canonical.parquet` + `audit.json` +
   `sample.jsonl` + card.
 
@@ -999,28 +999,34 @@ Estado final do canonical: 3.723.512 linhas, 13 fontes, gate 4/4, família
 
 ## 4. Estado medido da última execução
 
+**Canonical no Hub** (audit.json de 2026-12-22T19:06:09Z):
+
 ```
-18.470 materiais · 15.905 com Tc (média 22,6 K, máx 294 K)
-família: other 7482 · cuprate 6744 · ferrite 1778 · heavy_fermion 1163
-         oxide 729 · carbon 305 · chevrel 269
-label_state: superconductor 14069 · unidentified 2906 · confirmed_non_sc 1495
-split: train 13847 · test 2893 · val 1730
-tier: A 1929 · B 3830 · C 299 · D 12412
-gate: 4/4 passam · baseline só-composição MAE 17,3 K no teste
+3.723.512 materiais · 18.077 com Tc (média 20,0 K, máx 294 K)
+13 fontes · gate 4/4
+família: other 2.176.822 · heavy_fermion 1.188.701 · oxide 278.227
+         carbon 27.715 · cuprate 24.668 · ferrite 9.975 · organic 9.739
+         chevrel 7.665
+label_state: unidentified 3.706.451 · superconductor 14.183
+             confirmed_non_sc 2.878
+split: train 2.027.847 · test 1.442.183 · val 253.482
+tier: A 3.345.834 · B 365.599 · D 12.061 · C 18
 ```
 
-Preenchimento: `band_gap`/`e_above_hull` 32,5%, `spacegroup` 40,3%,
-`formation_energy` 11,5%, `debye_T` 4,7%, `structure_cif` 30,9% (5.759
-CIFs). `lambda`, `omega_log`, `DOS_EF`, `phonon_freq`: 100% ausentes.
+Preenchimento (ausência): `spacegroup` e `structure_cif` 0%,
+`formation_energy` 0,5%, `e_above_hull` 0,6%, `band_gap` 9,9%,
+`magmom` 20,1%, `eps_static` 98,8%, `bulk_modulus`/`shear_modulus` 99,3%,
+`debye_T` 99,87%, `phonon_freq` 99,97%, `lambda`/`omega_log`/`DOS_EF` **100%**.
 
-Reproduzir:
+Reproduzir (o pipeline vive no Hub, não na máquina local):
 
 ```bash
-uv run --with pandas --with pyarrow --with pymatgen python scripts/build_dataset.py
+hf jobs uv run scripts/jobs/merge_datasets.py   --flavor cpu-upgrade --timeout 8h --secrets HF_TOKEN   --name merge-canonical --detach --full
 ```
 
-Log JSON Lines em `logs/build_dataset-<utc>.jsonl` (~150 s, 18 etapas com
-início/fim e heartbeat).
+O `scripts/data/build_dataset.py` é o pipeline local antigo (execução de
+2026-12-21, 18.470 linhas) — substituído pelo merge no Hub. Os números dele
+estão preservados em `data/processed/audit.json`.
 
 ## Fontes
 
@@ -1033,7 +1039,7 @@ início/fim e heartbeat).
 - Foundry/Stanev SuperCon limpo — Stanev et al., npj Comput. Mater. 4, 29
   (2018) — https://doi.org/10.1038/s41524-018-0085-8
 - Regra de Tc (média se σ < 5 K, senão exclui) — Stanev et al. (2018), acima
-- Estrutura do pipeline e gate — `DATASETS.md` §5.5 e §5.6
+- Estrutura do pipeline e gate — `docs/DATASETS.md` §5.5 e §5.6
 - Armadilhas de API do MP — observadas em `scripts/fetch_mp.py` e
   `logs/fetch_mp-*.jsonl`
 - Medições de consolidação (§3.10) — medidas localmente em 2026-12-22 com 21

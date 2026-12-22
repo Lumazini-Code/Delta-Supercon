@@ -43,7 +43,7 @@ junto** — URL, DOI, arXiv ou livro+capítulo. Sem fonte, o número não entra.
 - Em texto: `(Autor, veículo, ano — URL)` na mesma linha ou na seção de fontes
   do documento.
 - Número que não foi confirmado na fonte vai marcado como "não confirmado".
-- Cada documento (`DATASETS.md`, `PROJECT.md`, `docs/*.md`, `data/raw/RAW.md`,
+- Cada documento (`docs/DATASETS.md`, `docs/PROJECT.md`, `docs/*.md`, `data/raw/RAW.md`,
   `data/samples/SAMPLES.md`) termina com uma seção `## Fontes` com os links.
 - Ao atualizar um documento, conferir se a fonte nova entrou na seção.
 
@@ -57,15 +57,22 @@ junto** — URL, DOI, arXiv ou livro+capítulo. Sem fonte, o número não entra.
 
 ## Documentos do projeto
 
-- `PROJECT.md` — plano do modelo (two-tower, torre de física sem composição).
-- `DATASETS.md` — levantamento das fontes e regras de curadoria.
-- `docs/PIPELINE.md` — o que `scripts/build_dataset.py` faz, as armadilhas já
-  encontradas e os métodos discutidos que ainda não foram escritos.
+- `README.md` — visão geral do projeto (o ponto de entrada).
+- `docs/PROJECT.md` — plano do modelo (two-tower, torre de física sem composição).
+- `docs/DATASETS.md` — levantamento das fontes, estado de ingestão e regras de
+  curadoria.
+- `docs/PIPELINE.md` — o que o pipeline faz, as armadilhas já encontradas, as
+  medições de performance e os métodos discutidos que ainda não foram escritos.
 - `docs/ARCHITECTURE.md` — estudo de arquitetura do modelo: o que os dados
   permitem hoje, auto-supervisionado vs pré-treino supervisionado, arquiteturas
   candidatas, parâmetros, alvos da loss e decisões em aberto.
+- `docs/PREREG.md` — pré-registro do experimento de arquitetura (congelado).
+- `docs/VALIDATION.md` — validação de uma descoberta antes de publicar.
+- `data/raw/RAW.md` e `data/samples/SAMPLES.md` — inventário dos dados brutos e
+  das amostras.
 - `data/processed/` é derivado e ignorado pelo Git; versiona-se só a evidência
-  (`audit.json`, card `README.md` e `sample.jsonl`).
+  (`audit.json`, card `README.md` e `sample.jsonl`). O `audit.json` local é da
+  execução antiga (18.470 linhas); o **autoritativo** é o do repo no Hub.
 
 ## Logging obrigatório
 
@@ -121,7 +128,7 @@ O Job recebe o token por `--secrets HF_TOKEN`; o script lê `os.environ`.
 ### Esqueleto de um Job
 
 ```bash
-hf jobs uv run scripts/job_<fonte>.py \
+hf jobs uv run scripts/jobs/job_<fonte>.py \
   --flavor cpu-basic --timeout 8h --secrets HF_TOKEN \
   --name <fonte>-<variante> --detach
 ```
@@ -201,7 +208,7 @@ com várias operações de uma vez, não um commit por arquivo.
 
 O servidor do AFLOW recusa conexões dos IPs da AWS usados pelos Jobs
 (`Connection timed out`, não `DB Fail`). O DNS resolve e o Hugging Face responde
-na mesma execução, então o bloqueio é do lado remoto. `scripts/net_test.py`
+na mesma execução, então o bloqueio é do lado remoto. `scripts/tests/net_test.py`
 reproduz o diagnóstico de dentro de um Job. Quando isso acontecer, registrar a
 pendência e seguir para outra fonte — não insistir.
 

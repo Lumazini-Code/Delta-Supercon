@@ -61,12 +61,12 @@ das demais famílias.
 (`heavy_fermion` tem 0). O teste não-holdout tem 1.730 linhas e 1.325
 supercondutores.
 
-**Splits:** gerados por `scripts/build_dataset.py` com `--seed 42`,
+**Splits:** gerados por `scripts/data/build_dataset.py` com `--seed 42`,
 estratificados por família e por material, com `heavy_fermion` inteira no
 teste. O split é determinístico dado o dataset e a seed, mas **ainda não está
 congelado em arquivo** — ver §7 (pré-requisitos).
 
-**Proibições de entrada (herdadas do PROJECT.md §2):** nenhuma consequência da
+**Proibições de entrada (herdadas do docs/PROJECT.md §2):** nenhuma consequência da
 supercondução (gap supercondutor, Meissner, Hc1/Hc2, queda de resistividade);
 nenhum derivado de composição na torre de física; `Tc_supercon` do JARVIS não
 é rótulo.
@@ -192,7 +192,8 @@ quê, e se o resultado foi afetado.
 
 | data | desvio | motivo | afeta o resultado? |
 |---|---|---|---|
-| | | | |
+| 2026-12-22 | **O dataset mudou de escala**: de 18.470 linhas (execução local de 2026-12-21) para **3.723.512** (canonical no Hub, 13 fontes, gate 4/4). Os números da §2 estão congelados na execução antiga e **não valem mais**. | O pipeline passou a rodar em HF Jobs e o canonical foi reconstruído com 13 fontes (Alexandria 2,6 M, GNoME 520 mil, OQMD 455 mil, MP dump 108 mil, COD 4.267, ...). | **Sim** — todos os n do §2, os splits e as contagens por família mudaram. O pré-registro precisa ser refeito sobre o dataset novo antes do primeiro treino. |
+| 2026-12-22 | Nova família `organic` (9.739 linhas) e coluna `is_organic`; 6.145 linhas mudaram de família (oxide/other/carbon → organic). | O `infer_family` classificava qualquer fórmula com O como `oxide`, pegando 2.112 orgânicos. | Sim — muda a estratificação por família e o holdout. |
 
 ## 10. Reprodutibilidade
 

@@ -15,42 +15,43 @@ Três estados possíveis por fonte, e a diferença importa:
 - **não processado** — nada foi baixado nem convertido.
 
 O `audit.json` é a fonte autoritativa do primeiro estado; a listagem de
-`parts/*/*.parquet` é a do segundo. Uma fonte pode ter partes e não estar no
-audit — foi o caso do `matbench_phonons` e é o do `omat24` agora.
+`parts/*/*.parquet` é a do segundo.
 
-### 0.1 No canonical (12 fontes, 3.717.708 linhas)
+### 0.1 No canonical (13 fontes, 3.723.512 linhas)
 
-Do `audit.json` gerado em 2026-12-22T04:07:33Z.
+Do `audit.json` gerado em 2026-12-22T19:06:09Z. Gate 4/4.
 
 | Fonte | Linhas no canonical | Partes no Hub | Cobertura |
 |---|---:|---:|---|
-| Alexandria | 2.959.301 | 270 (1.114,6 MB) | parcial — o levantamento fala em 5,8 M estruturas |
-| GNoME | 520.896 | 28 (219,8 MB) | ~381 mil estáveis + o resto do summary |
-| OQMD (toolkit) | 206.618 | 52 (149,2 MB) | parcial — o dump completo tem 1,3 M+ |
-| MP dump | 11.812 | 134 (473,6 MB) | parcial |
+| Alexandria | 2.617.296 | 270 (1.114,6 MB) | parcial — o levantamento fala em 5,8 M estruturas |
+| GNoME | 520.786 | 28 (219,8 MB) | ~381 mil estáveis + o resto do summary |
+| OQMD (toolkit) | 455.100 | 52 (149,2 MB) | parcial — o dump completo tem 1,3 M+ |
+| MP dump | 108.107 | 147 (496,5 MB) | parcial — 154.719 na v2022.10.28 |
 | Foundry/Stanev | 6.186 | 2 (0,8 MB) | ok |
+| COD | 4.267 | 1 (273,7 MB) | **amostra** — 5 shards em ingest (514.527 ids) |
 | 3DSC_ICSD | 3.725 | 5 (0,3 MB) | ok |
-| 3DSC_MP | 3.501 | 2 (1,3 MB) | ok |
-| JARVIS-DFT | 3.367 | 6 (47,5 MB) | parcial — a base tem ~75–76 mil |
+| 3DSC_MP | 3.496 | 2 (1,3 MB) | ok |
+| JARVIS-DFT | 2.344 | 6 (47,5 MB) | parcial — a base tem ~75–76 mil |
 | SuperCon MDR | 2.154 | 3 (0,9 MB) | ok |
-| AFLOW | 120 | 22 (7,2 MB) | **muito parcial** — bloqueio por IP, ver §3.8.1 |
-| AFLOW Debye | 18 | (idem) | **na prática vazio** — `debye_T` tem 100% de ausência |
-| MP toolkit | 10 | 7 (74,1 MB) | **praticamente vazio** |
+| AFLOW | 29 | 22 (7,2 MB) | **bloqueio por IP** — ver §3.8.1 |
+| AFLOW Debye | 18 | (idem) | **na prática vazio** — `debye_T` tem 99,87% de ausência |
+| MP toolkit | 4 | 7 (74,1 MB) | **praticamente vazio** |
+
+Total de partes no Hub: 605 arquivos, 2,8 GB.
 
 ### 0.2 Digest feito, fora do canonical
 
 | Fonte | Partes no Hub | Situação |
 |---|---:|---|
-| **OMat24** | 10 (62,8 MB, em curso) | Job `6b2a632ab24e6835cb5f6ae3` rodando o split de 1M (1.009.850 linhas). Falta consolidar. |
-| **Matbench phonons** | 1 (0,2 MB) | partes enviadas mas **nunca entraram no audit** — ficaram fora da consolidação. |
+| **OMat24** | 59 (441,4 MB) | 1.171.316 linhas do split de 1M. **0 fórmulas novas** — todas já estão no canonical. |
+| **Matbench phonons** | 1 (0,2 MB) | 1.080 fórmulas, **0 novas**. |
 
 ### 0.3 Não processados
 
 **Estrutura + DFT (§1):**
 
-- **COD** — 520 mil+ CIFs experimentais.
 - **ICSD** — ~300 mil estruturas, licença comercial (bloqueio legal, não técnico).
-- **Matbench** — as 13 tarefas (só `phonons` foi digerido, e nem consolidado).
+- **Matbench** — 12 das 13 tarefas (só `phonons` foi digerido).
 - **Matbench Discovery / WBM** — 256.963 estruturas de teste. O sAlex entrou via
   `alexandria`, mas o WBM não.
 
@@ -74,18 +75,15 @@ Do `audit.json` gerado em 2026-12-22T04:07:33Z.
 
 ### 0.4 O que fazer, em ordem
 
-1. **Consolidar o OMat24** quando o Job terminar — é a única fonte com partes
-   novas e volume relevante (1 M linhas). Com o índice incremental do
-   `job_consolidate.py`, isso custa O(dados novos).
-2. **Consolidar o `matbench_phonons`** — 1 parte já está no Hub e nunca entrou.
-   Custa quase nada e fecha uma tarefa do §1.
-3. **Completar o que está parcial e já tem pipeline**: JARVIS (3.367 de ~75 mil),
-   OQMD (206 mil de 1,3 M), Alexandria (2,96 M de 5,8 M), MP dump (11,8 mil).
+1. **Terminar o ingest do COD** — 5 shards rodando (514.527 ids). Depois, rodar
+   o merge.
+2. **Completar o que está parcial e já tem pipeline**: JARVIS (2.344 de ~75 mil),
+   OQMD (455 mil de 1,3 M), Alexandria (2,6 M de 5,8 M), MP dump (108 mil).
    Aqui o gargalo é tempo de Job, não código.
-4. **AFLOW** — 120 linhas é ruído. Retomar só quando o bloqueio por IP expirar
+3. **AFLOW** — 29 linhas é ruído. Retomar só quando o bloqueio por IP expirar
    (§3.8.1); o caminho do `positions_fractional` já está validado.
-5. **Fônons** — MP Phonon DB é o próximo grande, e é o que destrava a torre 2.
-6. **λ e ω_log** — não é ingestão, é cálculo DFPT. Decisão de projeto, não de
+4. **Fônons** — MP Phonon DB é o próximo grande, e é o que destrava a torre 2.
+5. **λ e ω_log** — não é ingestão, é cálculo DFPT. Decisão de projeto, não de
    pipeline.
 
 ## 1. Estrutura cristalina + propriedades DFT (grandes)
@@ -94,16 +92,16 @@ Estado: ✅ canonical · 🟡 digest (partes no Hub, fora do canonical) · ⬜ n
 
 | Dataset | Estado | Tamanho | Conteúdo | Acesso |
 |---|---|---|---|---|
-| **Materials Project (MP)** | ✅ canonical (11.812 linhas; parcial) | 154.719 estruturas na v2022.10.28 (Matbench Discovery); >200 mil entradas hoje | estrutura relaxada, energia de formação, e_above_hull, band gap, DOS, elasticidade, magnetismo | API com chave; dump público no Figshare (14 GB, `all_mp_tasks`) |
-| **OQMD** | ✅ canonical (206.618; parcial) | 1,3 milhão+ materiais (v1.7, maio/2025) | GGA-PBE consistente, formação, hull, estrutura | dump MySQL (~100 GB), oqmd.org/download |
-| **AFLOW (AFLOWLIB)** | ✅ canonical (120; bloqueio por IP) | >3 milhões de compostos | estrutura, gap, Debye (modelo quase-harmônico), elasticidade | aflow.org, API REST |
-| **Alexandria** | ✅ canonical (2.959.301; parcial) | 5,8 milhões de estruturas (expansão 2025; 175 mil no hull); sAlex25 com 14 M fora do equilíbrio (forças/tensões) | estrutura, energia, hull | alexandria.icams.rub.de; sAlex no Matbench Discovery |
-| **JARVIS-DFT (NIST)** | ✅ canonical (3.367; parcial) | ~75–76 mil materiais | optb88vdw/TBmBJ, gap, fônons, dielétrico, 2D (JARVIS-2D) | jarvis.nist.gov, API |
-| **OMat24 (Meta FAIR)** | 🟡 digest em curso (1 M do split 1M) | 110 M+ cálculos DFT (101 M de treino, ~3,2 M materiais distintos) | energia, forças, tensão — feito para MLIP | Hugging Face `facebook/OMAT24` (LMDB/ASE) |
-| **GNoME (DeepMind)** | ✅ canonical (520.896) | 2,2 M estruturas (380 mil estáveis) | estrutura + energia | dump público (Figshare) |
-| **COD** | ⬜ não processado | 520 mil+ estruturas experimentais (nov/2024) | CIF experimental | crystallography.net |
+| **Materials Project (MP)** | ✅ canonical (108.107; parcial) | 154.719 estruturas na v2022.10.28 (Matbench Discovery); >200 mil entradas hoje | estrutura relaxada, energia de formação, e_above_hull, band gap, DOS, elasticidade, magnetismo | API com chave; dump público no Figshare (14 GB, `all_mp_tasks`) |
+| **OQMD** | ✅ canonical (455.100; parcial) | 1,3 milhão+ materiais (v1.7, maio/2025) | GGA-PBE consistente, formação, hull, estrutura | dump MySQL (~100 GB), oqmd.org/download |
+| **AFLOW (AFLOWLIB)** | ✅ canonical (29; bloqueio por IP) | >3 milhões de compostos | estrutura, gap, Debye (modelo quase-harmônico), elasticidade | aflow.org, API REST |
+| **Alexandria** | ✅ canonical (2.617.296; parcial) | 5,8 milhões de estruturas (expansão 2025; 175 mil no hull); sAlex25 com 14 M fora do equilíbrio (forças/tensões) | estrutura, energia, hull | alexandria.icams.rub.de; sAlex no Matbench Discovery |
+| **JARVIS-DFT (NIST)** | ✅ canonical (2.344; parcial) | ~75–76 mil materiais | optb88vdw/TBmBJ, gap, fônons, dielétrico, 2D (JARVIS-2D) | jarvis.nist.gov, API |
+| **OMat24 (Meta FAIR)** | 🟡 digest (59 partes; 0 fórmulas novas) | 110 M+ cálculos DFT (101 M de treino, ~3,2 M materiais distintos) | energia, forças, tensão — feito para MLIP | Hugging Face `facebook/OMAT24` (LMDB/ASE) |
+| **GNoME (DeepMind)** | ✅ canonical (520.786) | 2,2 M estruturas (380 mil estáveis) | estrutura + energia | dump público (Figshare) |
+| **COD** | 🟡 amostra no canonical (4.267); 5 shards em ingest | 535.110 estruturas experimentais | CIF experimental | crystallography.net |
 | **ICSD** | ⬜ não processado (licença comercial) | ~300 mil estruturas experimentais (não confirmado) | CIF experimental | comercial (licença) |
-| **Matbench** | 🟡 só `phonons` digerido, não consolidado | 13 tarefas (ex.: phonons 1.265, dielectric 4.764, expt_gap 4.604) | benchmark com splits fixos | matbench.materialsproject.org |
+| **Matbench** | 🟡 `phonons` digerido (0 fórmulas novas) | 13 tarefas (ex.: phonons 1.265, dielectric 4.764, expt_gap 4.604) | benchmark com splits fixos | matbench.materialsproject.org |
 | **Matbench Discovery** | ⬜ WBM não ingerido (sAlex entrou via Alexandria) | MP 154.719 treino + WBM 256.963 teste + sAlex ~10 M | benchmark de descoberta | matbench-discovery.materialsproject.org |
 
 ## 2. Fônons e acoplamento elétron-fônon (torre 2)
@@ -116,7 +114,7 @@ Estado: ✅ canonical · 🟡 digest (partes no Hub, fora do canonical) · ⬜ n
   anharmônicos (v2026.03.28.1).
 - 🟡 **Temperatura de Debye** — disponível no AFLOW (modelo quase-harmônico de
   Toher et al. 2014). Digerido (`aflow_debye`, 18 linhas no canonical), mas
-  `debye_T` tem `missing_rate = 1.0`: na prática não há dado.
+  `debye_T` tem `missing_rate = 0.9987`: na prática não há dado.
 - ⬜ **λ e ω_log**: **não existe banco aberto em escala**. O que há são benchmarks
   pequenos (ex.: `kunyuan/dfpt-lambda-benchmark`, 21 materiais com λ
   experimental vs DFPT) e cálculos DFPT/EPW caso a caso. É o buraco real do
@@ -135,7 +133,7 @@ Estado: ✅ canonical · 🟡 digest (partes no Hub, fora do canonical) · ⬜ n
   código em github.com/aimat-lab/3DSC.
 - ⬜ **UCI Superconductivity Data (Hamidieh 2018)** — 21.263 supercondutores com
   81 features + Tc (sem estrutura cristalina).
-- **Zhang et al.** — 5.713 entradas SuperCon+ICSD.
+- ⬜ **Zhang et al.** — 5.713 entradas SuperCon+ICSD.
 - ⬜ **OSC-Superconductor** (Hugging Face, FINAL-Bench) — desafio de
   supercondutividade d-wave em materiais 2D, 1K–10K entradas.
 - ⬜ Hugging Face: `shreyaspullehf/superconductor-3dsc`,
@@ -253,11 +251,25 @@ Tabela única (Parquet + JSONL), uma linha por material:
 
 ```
 material_id, source, source_version, source_hash, formula_reduced,
-spacegroup, structure_cif, family, label_state, Tc_K, Tc_std, n_measurements,
-Tc_censoring_L, pressure_GPa, pressure_state, DOS_EF, lambda, omega_log,
-debye_T, e_above_hull, band_gap, missingness_mask, quality_tier,
-n_structures, split, family_holdout
+spacegroup, structure_cif, has_cif, family, is_organic, label_state,
+Tc_K, Tc_std, n_measurements, Tc_censoring_L, pressure_GPa, pressure_state,
+DOS_EF, lambda, omega_log, debye_T, e_above_hull, band_gap,
+missingness_mask, quality_tier, tc_flags, n_structures, split,
+family_holdout, also_in, formation_energy, bulk_modulus, shear_modulus,
+eps_static, magmom, phonon_freq, prop_sources
 ```
+
+37 colunas. As que não estavam no esquema original:
+
+- `has_cif` (bool) — a consolidação decide sem decodificar o CIF (ele é 78% dos
+  bytes de cada parte).
+- `is_organic` (bool) — tem C e H na fórmula. A família `organic` vem antes de
+  `carbon` e `oxide` no `infer_family`.
+- `also_in` — todas as fontes que contribuíram para aquela fórmula.
+- `prop_sources` — qual fonte deu cada propriedade (coalesce por coluna).
+- `tc_flags` — marca Tc implausível removido.
+- `formation_energy`, `bulk_modulus`, `shear_modulus`, `eps_static`,
+  `magmom`, `phonon_freq` — propriedades DFT.
 
 - `label_state` ∈ {superconductor, unidentified, confirmed_non_sc}.
 - `pressure_state` ∈ {ambient, measured, absent}.

@@ -57,7 +57,7 @@ parâmetro é a causa.
   NLL, que cobre ruído aleatório). Medir cobertura empírica e ECE.
 - **Teste de permutação / nulo.** Embaralhar os rótulos e repetir o pipeline
   inteiro: a métrica tem de cair para o acaso. Se não cair, há vazamento.
-- **Ablação de missingness** (já no PROJECT.md §2.1): trocar o padrão de
+- **Ablação de missingness** (já no docs/PROJECT.md §2.1): trocar o padrão de
   ausência e ver quanto o score muda. Se muda muito, o atalho é o missingness,
   não a física.
 - **Múltiplas comparações.** Se testamos 20 propriedades e 7 famílias, algum
@@ -139,7 +139,7 @@ definido contra a literatura, não contra o banco de treino.
 ## 4. Validação causal (o parâmetro explica a supercondutividade?)
 
 Se a afirmação é "λ e ω_log definem a supercondutividade", isso é uma afirmação
-**causal**, e o modelo é correlacional (PROJECT.md §8; AIMA 13.5). O que é
+**causal**, e o modelo é correlacional (docs/PROJECT.md §8; AIMA 13.5). O que é
 preciso:
 
 - **Grafo causal explícito**: composição → λ, ω_log; pressão → ω_log, λ;
