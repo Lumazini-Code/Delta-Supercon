@@ -93,3 +93,112 @@ em runtime e bug de ordem de execução, que não aparecem como exceção.
   impressos.
 - Checar ao final: o log existe, cobre todas as etapas e permite reconstruir o
   que aconteceu sem rodar o script de novo.
+
+## Como rodar ingestão em escala (HF Jobs)
+
+O dataset real **não passa pela máquina local**: cada fonte é ingerida por um
+HF Job que baixa da origem, normaliza e escreve as partes no repo
+`Lumazini-Code/delta-supercon` via API. A consolidação é outro Job.
+
+### Autenticação
+
+O token HF vive no Manager da Alpha, não no ambiente. Ler na hora, nunca
+imprimir nem gravar em arquivo:
+
+```bash
+export HF_TOKEN=$(python3 -c "
+import sqlite3, json
+c = sqlite3.connect('/home/felipe/.local/opt/alpha-ai/Modules/mcp_manager/db/ava_mcp_servers.db')
+a = json.loads(c.execute("select headers_json from mcp_servers where name='huggingface'").fetchone()[0])['Authorization']
+print(a.split(' ',1)[1])
+")
+```
+
+O Job recebe o token por `--secrets HF_TOKEN`; o script lê `os.environ`.
+
+### Esqueleto de um Job
+
+```bash
+hf jobs uv run scripts/job_<fonte>.py \
+  --flavor cpu-basic --timeout 8h --secrets HF_TOKEN \
+  --name <fonte>-<variante> --detach
+```
+
+- `--detach` devolve o id na hora; sem ele o comando fica preso ao Job.
+- Os argumentos do script vêm **depois** do nome do arquivo; os do `hf jobs`
+  antes. `--verbose` tem de vir antes do subcomando.
+- O script precisa do cabeçalho PEP 723 (`# /// script` + `dependencies`) —
+  `uv run` no Job instala a partir dele, sem `pip install`.
+- `/data` é reservado para artefatos do Job; volumes de dataset/model/space são
+  **read-only**, então a escrita no repo é sempre por `create_commit`.
+
+### Flavor: escolher pelo gargalo, não pelo tamanho
+
+| gargalo | flavor | por quê |
+|---|---|---|
+| memória (payload grande por registro) | `cpu-basic` | 16 GB; `cpu-upgrade` só tem 32 GB e custa 3× |
+| CPU (parse/transformação) | `cpu-basic` | o parse é single-thread; 8 vCPU não ajudam |
+| rede (download de muitas URLs) | `cpu-basic` | o limite é do servidor remoto, não da CPU |
+
+**`cpu-basic` (2 vCPU, 16 GB, US$ 0,01/h) resolve quase tudo.** `cpu-upgrade`
+(8 vCPU, 32 GB, US$ 0,03/h) só compensa se o trabalho for de fato paralelo em
+CPU — o que, medido, nunca foi o caso aqui.
+
+### Regras de memória e paralelização
+
+1. **Medir a memória antes de paralelizar.** `json.loads` de um shard de 16,6 MB
+   comprimido deu 1,4 GB de RSS; extrapolado para 156 MB, ~13 GB. Se o dict
+   descomprimido não cabe com folga, não paralelize.
+2. **Detectar a cota real do cgroup, não `os.cpu_count()`.** Dentro do Job ele
+   devolve os cores do **host** (16 no `cpu-basic`, 64 no `cpu-upgrade`), não a
+   cota do flavor. Ler `/sys/fs/cgroup/cpu.max` (v2) ou
+   `cpu.cfs_quota_us`/`cpu.cfs_period_us` (v1).
+3. **Lote fixo, nunca adaptativo para cima.** O teto existe para limitar a
+   memória total em voo (`workers × batch_size`).
+4. **Processos para CPU, threads para rede.** O GIL serializa pandas; threads
+   só ganham quando a espera é de socket.
+5. **Mais threads que vCPU piora.** No `cpu-basic` (2 vCPU), 16 threads foram 2×
+   mais lentas que 8. A regra é `workers ≈ 4 × vCPUs`.
+6. **Escrever em blocos para disco.** Manter o DataFrame inteiro e depois fazer
+   `df[keep]` duplica a memória e estoura o flavor. `ParquetWriter` por bloco
+   mantém o pico no tamanho de um bloco.
+
+### Janelas e retomada
+
+Cada janela vira **um commit**, então uma interrupção custa no máximo uma
+janela. O nome da janela é determinístico a partir do índice, o que torna a
+retomada uma checagem de existência no Hub (`--skip-existing`).
+
+O Hub limita a **256 commits por hora** por repositório: usar `create_commit`
+com várias operações de uma vez, não um commit por arquivo.
+
+### Armadilhas que custaram execução
+
+- **Upload de arquivo único grande (77 MB) estagna sem erro.** Fatiar em partes
+  de 20 mil linhas resolve.
+- **Um membro corrompido não pode derrubar o Job.** Capturar a falha por item,
+  logar com o nome e seguir. O membro idx 88 do MP dump tem CRC de gzip
+  quebrado na origem e matou 110 shards.
+- **`snapshot_download` devolve `str`, não `Path`.** Converter logo após.
+- **`zstd` nível 1** é o ponto: 43% menor que snappy no mesmo tempo. Nível 9
+  leva 5,6× mais para economizar 0,7 MB.
+- **Não vetorizar a agregação por fórmula.** `groupby` foi 12× mais lento que o
+  loop Python; DuckDB foi mais lento e mais faminto de RAM.
+- **`structure_cif` é 78% dos bytes** de cada parte. Ler a coluna só para saber
+  se está vazia custa 96% do tempo de leitura: materializar `has_cif` (bool) no
+  ingest e ler só ele.
+
+### Verificar antes de declarar sucesso
+
+1. `hf jobs inspect <id> --format json` → `status.stage` tem de ser `COMPLETED`.
+2. `hf jobs logs <id>` → procurar `concluido`, `Killed`, `Traceback`.
+3. Ler a parte de volta do Hub e conferir contagem e preenchimento das colunas.
+4. `audit.json` → `gate` sem nenhuma entrada com `ok: false`.
+
+### Bloqueio por IP de origem
+
+O servidor do AFLOW recusa conexões dos IPs da AWS usados pelos Jobs
+(`Connection timed out`, não `DB Fail`). O DNS resolve e o Hugging Face responde
+na mesma execução, então o bloqueio é do lado remoto. `scripts/net_test.py`
+reproduz o diagnóstico de dentro de um Job. Quando isso acontecer, registrar a
+pendência e seguir para outra fonte — não insistir.
