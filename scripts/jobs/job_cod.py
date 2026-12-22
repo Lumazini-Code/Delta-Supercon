@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import logging
 import re
@@ -165,15 +166,7 @@ def infer_family(reduced):
 
 
 def fetch(url, timeout=120, retries=4):
-    """GET com retry e backoff exponencial.
-
-    O servidor do COD derruba a conexao sob rajada (Connection reset by peer,
-    Connection refused, Remote end closed, IncompleteRead). Medido com 5 Jobs
-    x 8 threads = 40 conexoes simultaneas: 24-33 dos 101 anos falhavam por
-    Job, e os anos que falhavam eram DIFERENTES em cada Job (so 2 em comum de
-    59) — ou seja, e rate limit por rajada, nao ano quebrado. Sem retry, esses
-    anos ficam de fora da enumeracao e os ids deles nunca sao baixados.
-    """
+    """GET com retry e backoff exponencial."""
     last = None
     for attempt in range(1, retries + 1):
         try:
@@ -186,6 +179,50 @@ def fetch(url, timeout=120, retries=4):
                 break
             time.sleep(2 ** attempt)
     raise last
+
+
+def fetch_year_ids(year, max_attempts=25):
+    """Enumera os ids de um ano, tolerando a truncagem do servidor.
+
+    O servidor do COD corta a resposta no meio (IncompleteRead / Remote end
+    closed) de forma FLAKY: medido no ano 2012 (27.656 entradas), 8 tentativas
+    seguidas falharam com parciais de 0,5 a 12 mil ids, e a 8a veio completa.
+    Cada parcial traz ids DIFERENTES, entao a uniao dos parciais converge para
+    o ano inteiro — medido: 3% -> 30% -> 37% -> 44% -> 100% em 8 tentativas.
+
+    Por isso nao basta retry: e preciso ACUMULAR os ids de cada parcial
+    (IncompleteRead traz os bytes recebidos em .partial) e repetir ate a
+    resposta vir completa ou a uniao parar de crescer.
+    """
+    url = YEAR_URL % year
+    ids = set()
+    for attempt in range(1, max_attempts + 1):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=300) as r:
+                raw = r.read()
+            d = json.loads(raw)
+            for rec in d:
+                fid = rec.get("file")
+                if fid:
+                    ids.add(str(fid))
+            log.info("ano %d completo: %d entradas (tentativa %d)",
+                     year, len(ids), attempt)
+            return ids
+        except http.client.IncompleteRead as e:
+            got = set(m.decode() for m in
+                      re.findall(rb'"file":"(\d+)"', e.partial))
+            before = len(ids)
+            ids |= got
+            log.info("ano %d parcial t%d: %d ids, uniao=%d (+%d)",
+                     year, attempt, len(got), len(ids), len(ids) - before)
+        except Exception as e:
+            log.warning("ano %d tentativa %d: %s %s", year, attempt,
+                        type(e).__name__, str(e)[:80])
+        time.sleep(2)
+    log.warning("ano %d: %d ids apos %d tentativas (pode estar incompleto)",
+                year, len(ids), max_attempts)
+    return ids
 
 
 def enumerate_ids(limit=None, shard=(0, 1), sample=False, seed=42):
@@ -205,19 +242,11 @@ def enumerate_ids(limit=None, shard=(0, 1), sample=False, seed=42):
     ids = []
     t0 = time.monotonic()
     for y in YEARS:
-        try:
-            raw = fetch(YEAR_URL % y, timeout=180)
-            d = json.loads(raw)
-        except Exception as e:
-            log.warning("ano %d falhou: %s", y, str(e)[:100])
-            continue
+        got = fetch_year_ids(y)
+        ids.extend(got)
         # Pausa curta entre anos: 5 Jobs x 8 threads = 40 conexoes simultaneas
         # ao mesmo servidor, e a rajada e o que dispara o rate limit.
         time.sleep(0.3)
-        for rec in d:
-            fid = rec.get("file")
-            if fid:
-                ids.append(str(fid))
         if len(ids) % 50000 < 30000:
             log.info("enumerado ano=%d total=%d %.0fs", y, len(ids),
                      time.monotonic() - t0)
@@ -232,6 +261,44 @@ def enumerate_ids(limit=None, shard=(0, 1), sample=False, seed=42):
     if limit:
         ids = ids[:limit]
     log.info("shard %d/%d -> %d ids", shard_i, shard_n, len(ids))
+    return ids
+
+
+IDS_PATH = "cod_ids.txt"
+
+
+def save_ids(repo, ids):
+    """Grava a lista de ids no Hub (um id por linha).
+
+    A enumeracao e o passo fragil: o servidor do COD corta a resposta no meio
+    (IncompleteRead) e, com 5 Jobs enumerando em paralelo, a contencao derruba
+    a taxa — medido: 1 Job sozinho enumerou 514.527 ids com 5 warnings; 5 Jobs
+    em paralelo enumeraram 256.414 (metade). Por isso a enumeracao roda UMA vez
+    e o resultado fica no Hub; os shards leem a lista em vez de re-enumerar.
+    """
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    p = Path("/tmp") / IDS_PATH
+    p.write_text("\n".join(sorted(ids)) + "\n", encoding="utf-8")
+    HfApi().create_commit(
+        repo_id=repo, repo_type="dataset",
+        operations=[CommitOperationAdd(path_in_repo=IDS_PATH,
+                                       path_or_fileobj=str(p))],
+        commit_message="cod: lista de %d ids enumerados" % len(ids))
+    log.info("ids salvos no Hub: %d", len(ids))
+
+
+def load_ids(repo):
+    """Le a lista de ids do Hub. Devolve None se nao existir."""
+    from huggingface_hub import hf_hub_download
+
+    try:
+        p = hf_hub_download(repo, IDS_PATH, repo_type="dataset")
+    except Exception as e:
+        log.warning("lista de ids nao encontrada no Hub: %s", str(e)[:100])
+        return None
+    ids = [x.strip() for x in Path(p).read_text().splitlines() if x.strip()]
+    log.info("ids lidos do Hub: %d", len(ids))
     return ids
 
 
@@ -478,6 +545,8 @@ def main():
                     help="threads de download de CIF (8 e o teto medido)")
     ap.add_argument("--sample", action="store_true",
                     help="embaralha os ids antes do --limit (amostra aleatoria)")
+    ap.add_argument("--enumerate-only", action="store_true",
+                    help="so enumera os ids e grava a lista no Hub (rodar 1 vez)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--repo", default=REPO)
     args = ap.parse_args()
@@ -493,8 +562,26 @@ def main():
     sha = hashlib.sha256((VERSION + "|" + BASE).encode()).hexdigest()
     up = BatchUploader(args.repo, "parts/" + SOURCE, batch_size=1)
 
-    ids = enumerate_ids(limit=args.limit, shard=(shard_i, shard_n),
-                        sample=args.sample, seed=args.seed)
+    # A enumeracao e o passo fragil (o servidor corta a resposta e a contencao
+    # entre Jobs derruba a taxa). Por isso ela roda UMA vez, com
+    # --enumerate-only, e a lista fica no Hub; os shards leem dela.
+    ids = None
+    if not args.enumerate_only:
+        ids = load_ids(args.repo)
+    if ids is None:
+        ids = enumerate_ids(limit=None, shard=(0, 1), sample=args.sample,
+                            seed=args.seed)
+        if args.enumerate_only:
+            save_ids(args.repo, ids)
+            log.info("enumeracao concluida: %d ids (--enumerate-only)", len(ids))
+            return 0
+        # Sem a lista no Hub, cada shard enumera e fatia localmente.
+        ids = ids[shard_i::shard_n]
+    else:
+        ids = ids[shard_i::shard_n]
+    if args.limit:
+        ids = ids[:args.limit]
+    log.info("shard %d/%d -> %d ids", shard_i, shard_n, len(ids))
     if not ids:
         log.error("nenhum id enumerado")
         return 1
