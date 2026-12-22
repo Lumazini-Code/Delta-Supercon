@@ -954,6 +954,49 @@ tem `formula_pretty`: o extrator original descartava 100% das entradas
 (`formulas reduziveis: 0 de 0`). A fórmula tem de sair da própria estrutura
 (`st.composition.reduced_formula`).
 
+### 3.10.12 COD: a fonte experimental e a família `organic` (2026-12-22)
+
+O COD (Crystallography Open Database) entrou: **4.267 fórmulas novas** no
+canonical (o total subiu de 3.719.245 para 3.723.512). É a primeira fonte
+**experimental** do dataset — as outras são DFT.
+
+**Acesso (medido):** não existe bulk download (`cod-cifs.tar.bz2` dá 404) e a
+API `/cod/result?format=json` trunca em ~6 MB e ignora `offset`/`page`. O
+caminho que funciona é `result.php?year=YYYY&format=json` (101 anos = 514.527
+ids em ~290 s) e depois `/cod/<id>.cif` (8,6 CIF/s com 8 threads; 16 degrada).
+Licença **CC0 / domínio público**.
+
+**Amostra aleatória (5.000 ids, seed 42):** 4.788 linhas, **90,4% de fórmulas
+novas** — contra 0% do OMat24. Mas 85% (4.060) são **orgânicos** (C+H), e a
+maioria é química de cristalografia de moléculas pequenas, não candidato a
+supercondutor.
+
+**O bug que a pergunta "por que descartar orgânicos?" expôs:** o
+`infer_family` testava `if "O" in elems: return "oxide"` sem checar se é
+orgânico. Resultado: **2.750 das 4.060 orgânicas do COD (68%)** e **2.112 no
+canonical** foram classificadas como `oxide` — misturando orgânicos com óxidos
+inorgânicos no split estratificado e no holdout de família.
+
+**Correção:** `is_organic_formula` (C e H na fórmula) e a família `organic`
+**antes** de `carbon` e `oxide` no `infer_family`. Impacto medido no
+canonical: **6.145 linhas mudam de família** (2.488 other→organic, 2.112
+oxide→organic, 1.545 carbon→organic). Nova coluna `is_organic` (bool) no
+esquema canônico.
+
+**Por que manter os orgânicos:** o canonical já tinha 7.300 orgânicos (0,20%) e
+**23 deles são supercondutores com Tc** — fulleretos dopados (K3C60, Rb2NaC60)
+e grafite intercalado (CaC6, KC8), com Tc de 10 a 30 K. Descartar orgânicos
+deixaria o modelo sem ver justamente os supercondutores de Tc mais alta fora
+dos cupratos.
+
+**Armadilha:** o `cod` não estava no `SOURCE_PRIORITY` do
+`merge_datasets.py` — as 4.267 linhas caíram no bucket `'?'` do audit. Foi
+preciso um segundo merge com `"cod": 13, "aflow_debye": 14` (o `aflow_debye`
+também estava fora, com 18 linhas).
+
+Estado final do canonical: 3.723.512 linhas, 13 fontes, gate 4/4, família
+`organic` com 9.739 linhas, `is_organic` em 37 colunas.
+
 ## 4. Estado medido da última execução
 
 ```
