@@ -149,7 +149,13 @@ def finalize_part(df, source, version, sha):
 
     tc = pd.to_numeric(df["Tc_K"], errors="coerce")
     L = pd.to_numeric(df["Tc_censoring_L"], errors="coerce")
-    df["Tc_K"] = tc
+    # Tc <= 0 nao e medicao: fonte que grava 0 para "sem transicao" ensina
+    # Tc=0 ao modelo (PROJECT 3). Vira NaN; o sinal real e a censura L.
+    n_zero = int((tc.notna() & (tc <= 0)).sum())
+    if n_zero:
+        log.warning("tc_zero_anulado source=%s rows=%d", source, n_zero)
+    df["Tc_K"] = tc.where(tc > 0)
+    tc = df["Tc_K"]
     df["Tc_censoring_L"] = L
     df["label_state"] = np.where(
         tc.notna() & (tc > 0), "superconductor",
@@ -827,6 +833,247 @@ def src_scquest(cache):
     return finalize_part(out, "scquest", "scquest-2026-12-24", sha)
 
 
+
+# --------------------------------------------------------------------------
+# SCDB (isspfml.cn): Tc experimental, pressao de medicao e Tc sob pressao
+# --------------------------------------------------------------------------
+# API aberta /api/v1/materials?page=N&per_page=100: 3.239 materiais em 33
+# paginas (per_page=100; page_size/limit sao ignorados e voltam 25).
+# 3.046 sao experimentais e 193 sao Tc previsto por DFT (CALYPSO/DFPT):
+# como no SCQuest, so o experimental vira rotulo — gravar Tc calculado em
+# Tc_K contaminaria label_state (o merge deriva de Tc_K > 0).
+# Nao ha CIF (o endpoint /cif da 404): has_cif=False.
+# tc_under_pressure traz 1.501 pontos (pressao, Tc) em 919 registros; o
+# pressure_GPa da linha e a pressao do ponto de maior Tc (a mesma regra do
+# Tc_K: o valor de destaque do registro). synthesis_pressure vem em atm e
+# e pressao de sintese, nao de medicao — nao entra em pressure_GPa.
+SCDB_URL = "http://isspfml.cn/api/v1/materials?page=%d&per_page=100"
+SCDB_ATM_TO_GPA = 1.01325e-4
+
+
+def _scdb_get(url, timeout=60, retries=3):
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            last = e
+            log.warning("scdb falhou tentativa=%d url=%s err=%s",
+                        attempt, url, str(e)[:120])
+            time.sleep(3 * attempt)
+    raise last
+
+
+def src_scdb(cache):
+    items = []
+    page = 1
+    while True:
+        d = json.loads(_scdb_get(SCDB_URL % page))
+        batch = d.get("items") or []
+        items += batch
+        total = int(d.get("total") or 0)
+        log.info("scdb pagina=%d itens=%d acumulado=%d/%d",
+                 page, len(batch), len(items), total)
+        if not batch or len(items) >= total:
+            break
+        page += 1
+    log.info("scdb materiais=%d", len(items))
+
+    # Uma linha por formula (o canonical e uma linha por formula): entre os
+    # registros experimentais da mesma formula vence o de maior Tc.
+    best = {}
+    for x in items:
+        if not x.get("experimental"):
+            continue
+        red = reduce_formula(x.get("chemical_composition"))
+        if not red:
+            continue
+        tc = x.get("tc_value")
+        if not isinstance(tc, (int, float)) or tc <= 0:
+            continue
+        cur = best.get(red)
+        if cur is None or tc > cur.get("tc_value", 0):
+            best[red] = x
+    log.info("scdb formulas=%d (de %d materiais)", len(best), len(items))
+
+    rows = []
+    n_press = 0
+    for red, x in best.items():
+        press = None
+        tcp = x.get("tc_under_pressure") or {}
+        ps, ts = tcp.get("pressures") or [], tcp.get("tcs") or []
+        if ps and ts and len(ps) == len(ts):
+            i = max(range(len(ts)), key=lambda j: ts[j])
+            press = float(ps[i])
+            n_press += 1
+        fam = x.get("superconductor_family") or ""
+        rows.append({
+            "formula_reduced": red,
+            "spacegroup": str(x.get("space_group") or ""),
+            "structure_cif": "",
+            "Tc_K": float(x["tc_value"]),
+            "pressure_GPa": press,
+            "debye_T": x.get("debye_temperature_value"),
+            "family": {"cuprate": "cuprate",
+                       "heavy-fermion": "heavy_fermion"}.get(fam, ""),
+        })
+    log.info("scdb linhas=%d com pressao=%d", len(rows), n_press)
+
+    df = pd.DataFrame(rows)
+    for c in NUMERIC_PROPS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    out = empty_frame(len(df))
+    for c in df.columns:
+        if c in out.columns:
+            out[c] = df[c].values
+    sha = hashlib.sha256(json.dumps(sorted(best)).encode()).hexdigest()
+    return finalize_part(out, "scdb", "scdb-2026-12-24", sha)
+
+
+
+# --------------------------------------------------------------------------
+# HTSC-2025 (github xqh19970407/HTSC-2025): 140 estruturas com Tc previsto
+# --------------------------------------------------------------------------
+# Benchmark de supercondutores de alta Tc a pressao ambiente PREDITOS por
+# DFT/BCS (2023-2025): X2YH6, MXH3, M3XH8, LaH10, MgB2 e LowTc. O Tc do
+# arquivo e calculado, nao medido — pela regra do projeto (Tc calculado nao
+# vira rotulo, ver PIPELINE 2.3) ele NAO entra em Tc_K: o valor da fonte e a
+# estrutura (CIF), que traz 17 formulas novas ao canonical.
+# HTSC-2025.json: {chave: {"cif": <texto>, "tc": <float>}}; o CIF e P1
+# gerado pelo pymatgen, entao o spacegroup sai do SpacegroupAnalyzer.
+HTSC_JSON_URL = ("https://raw.githubusercontent.com/xqh19970407/"
+                 "HTSC-2025/main/HTSC-2025.json")
+
+
+def src_htsc2025(cache):
+    from pymatgen.io.cif import CifParser
+    from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+
+    p = download(HTSC_JSON_URL, cache / "HTSC-2025.json")
+    sha = sha_of(p)
+    d = json.loads(p.read_text(encoding="utf-8"))
+    log.info("htsc2025 materiais=%d", len(d))
+
+    rows = []
+    n_sg = 0
+    for key, v in d.items():
+        # a chave e "<classe>-<formula>"; a formula e o que identifica o
+        # material (a classe e so o agrupamento do benchmark).
+        formula = key.split("-", 1)[1] if "-" in key else key
+        red = reduce_formula(formula)
+        if not red:
+            log.warning("htsc2025 formula invalida key=%s", key)
+            continue
+        cif = v.get("cif") or ""
+        sg = ""
+        if cif:
+            try:
+                s = CifParser.from_str(cif).parse_structures(primitive=False)[0]
+                sg = SpacegroupAnalyzer(s, symprec=0.1).get_space_group_symbol()
+                n_sg += 1
+            except Exception as e:
+                log.warning("htsc2025 spacegroup falhou key=%s err=%s",
+                            key, str(e)[:100])
+        rows.append({
+            "formula_reduced": red,
+            "spacegroup": sg,
+            "structure_cif": cif,
+            "Tc_K": None,          # Tc previsto por DFT, nao medido
+            "pressure_GPa": None,
+        })
+    log.info("htsc2025 linhas=%d com spacegroup=%d", len(rows), n_sg)
+
+    df = pd.DataFrame(rows)
+    out = empty_frame(len(df))
+    for c in df.columns:
+        if c in out.columns:
+            out[c] = df[c].values
+    return finalize_part(out, "htsc2025", "htsc-2025", sha)
+
+
+
+# --------------------------------------------------------------------------
+# Cerqueira et al. (arXiv 2403.13496): hidretos com lambda, omega_log, E_hull
+# --------------------------------------------------------------------------
+# "Searching Materials Space for Hydride Superconductors at Ambient Pressure"
+# (Cerqueira, Sanna, Marques, 2024). O artigo NAO publica o dataset de 150 mil
+# compostos: a declaracao de dados diz que tudo esta no manuscrito e no SI.
+# O que existe de fato sao as duas tabelas do proprio LaTeX do arXiv
+# (tab:propa e tab:propb): 59 hidretos com Tc (Allen-Dynes), omega_log (K),
+# omega^2 (K), lambda e E_hull (meV/atom).
+#
+# O Tc e CALCULADO por DFPT + Allen-Dynes, nao medido — pela regra do projeto
+# (Tc calculado nao vira rotulo) ele nao entra em Tc_K. O valor da fonte e
+# lambda + omega_log + e_above_hull, que e exatamente o buraco da torre 2.
+# E_hull vem em meV/atom e o canonical usa eV/atom (VALIDATION: dH < 0,3 eV/atom).
+CERQ_EPRINT = "https://arxiv.org/e-print/2403.13496"
+CERQ_TABLES = ("tab:propa", "tab:propb")
+
+
+def _cerq_rows(tex, label):
+    """Linhas de uma tabela do LaTeX: \\ce{formula} & Tc & wlog & w2 & lam & hull."""
+    i = tex.index("\\label{%s}" % label)
+    j = tex.index("\\end{table}", i)
+    block = tex[i:j]
+    out = []
+    pat = re.compile(
+        r"^\s*(%?)\s*\\ce\{([^}]+)\}\s*&\s*([0-9.]+)\s*&\s*([0-9.]+)\s*&"
+        r"\s*([0-9.]+)\s*&\s*([0-9.]+)\s*&\s*([0-9.]+)", re.M)
+    for m in pat.finditer(block):
+        if m.group(1) == "%":
+            continue          # linha comentada no fonte: estrutura instavel
+        out.append((m.group(2), float(m.group(3)), float(m.group(4)),
+                    float(m.group(5)), float(m.group(6)), float(m.group(7))))
+    return out
+
+
+def src_cerqueira_hydride(cache):
+    import tarfile
+
+    p = download(CERQ_EPRINT, cache / "cerqueira_2403.13496.tar.gz")
+    sha = sha_of(p)
+    with tarfile.open(p) as tf:
+        name = next(m.name for m in tf.getmembers()
+                    if Path(m.name).name == "main.tex")
+        tex = tf.extractfile(name).read().decode("utf-8", "replace")
+
+    rows = []
+    for label in CERQ_TABLES:
+        rows += _cerq_rows(tex, label)
+    log.info("cerqueira_hydride linhas=%d", len(rows))
+
+    recs = []
+    for formula, tc, wlog, w2, lam, hull in rows:
+        red = reduce_formula(formula)
+        if not red:
+            log.warning("cerqueira_hydride formula invalida %s", formula)
+            continue
+        recs.append({
+            "formula_reduced": red,
+            "spacegroup": "",
+            "structure_cif": "",
+            "Tc_K": None,                 # Tc calculado (DFPT), nao medido
+            "pressure_GPa": None,
+            "lambda": lam,
+            "omega_log": wlog,
+            "e_above_hull": hull / 1000.0,  # meV/atom -> eV/atom
+        })
+    log.info("cerqueira_hydride formulas=%d", len(recs))
+
+    df = pd.DataFrame(recs)
+    for c in NUMERIC_PROPS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    out = empty_frame(len(df))
+    for c in df.columns:
+        if c in out.columns:
+            out[c] = df[c].values
+    return finalize_part(out, "cerqueira_hydride", "arxiv-2403.13496", sha)
+
+
 def src_aflow(cache):
     from huggingface_hub import hf_hub_download
     p = hf_hub_download("foundry-ml/dataset_debyet_aflow",
@@ -984,6 +1231,9 @@ SOURCES = {
     "mp_phonon": src_mp_phonon,
     "uci": src_uci,
     "scquest": src_scquest,
+    "scdb": src_scdb,
+    "htsc2025": src_htsc2025,
+    "cerqueira_hydride": src_cerqueira_hydride,
     "aflow": src_aflow,
     "foundry": src_foundry,
     "mp_toolkit": src_mp_toolkit,

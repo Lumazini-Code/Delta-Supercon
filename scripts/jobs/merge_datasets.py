@@ -123,9 +123,18 @@ SOURCE_PRIORITY = {
     # SCQuest (MaterialsAtlas): compilacao de literatura com lambda, wlog_K,
     # pressure_GPa e Tc ate 473 K. Entra depois das bases de DFT grandes.
     "scquest": 20,
+    # SCDB (isspfml.cn): Tc experimental com DOI, pressao de medicao e Tc sob
+    # pressao (0-500 GPa). Sem CIF; entra depois das fontes com estrutura.
+    "scdb": 21,
+    # HTSC-2025: 140 estruturas (CIF) de supercondutores previstos por DFT,
+    # sem Tc medido. Entra depois das fontes com Tc experimental.
+    "htsc2025": 22,
+    # Cerqueira et al. (arXiv 2403.13496): 59 hidretos com lambda, omega_log e
+    # E_hull calculados por DFPT. Sem Tc medido; e fonte de propriedade.
+    "cerqueira_hydride": 23,
 }
 DEFAULT_PRIORITY = 99
-N_SOURCES = 21          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
+N_SOURCES = 24          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
 
 # Colunas lidas na passada 1: as propriedades + o que decide Tc e a fonte.
 # pressure_GPa entra aqui e e coalescida como Tc (max entre fontes): ela nao
@@ -416,7 +425,13 @@ class State:
                 self.sg_prio[ids[take]] = prio[take]
 
         # Tc: agregado entre fontes (soma, contagem, soma de quadrados, L max).
-        has_tc = ~np.isnan(tc)
+        # Tc <= 0 nao e medicao: fonte que grava 0 para "sem transicao" inflaria
+        # a contagem e ensinaria Tc=0 (PROJECT 3). O sinal real e a censura L.
+        zero_tc = ~np.isnan(tc) & (tc <= 0)
+        if zero_tc.any():
+            log.warning("tc_zero_ignorado rows=%d (fonte=%s)", int(zero_tc.sum()),
+                        str(df["source"].to_numpy()[ok][zero_tc][0]) if "source" in df.columns else "?")
+        has_tc = ~np.isnan(tc) & (tc > 0)
         if has_tc.any():
             np.add.at(self.tc_sum, ids[has_tc], tc[has_tc])
             np.add.at(self.tc_cnt, ids[has_tc], 1)
@@ -612,7 +627,14 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
     # ---- rotulos ----
     tc = pd.to_numeric(df["Tc_K"], errors="coerce")
     L = pd.to_numeric(df["Tc_censoring_L"], errors="coerce")
-    df["Tc_K"] = tc
+    # Tc <= 0 nao e medicao: zero vem de fonte que grava 0 para "sem transicao"
+    # e, deixado passar, ensina Tc=0 ao modelo (PROJECT 3). Vira NaN; o sinal
+    # real dessas linhas e a censura L, que fica intacta.
+    n_zero = int((tc.notna() & (tc <= 0)).sum())
+    if n_zero:
+        log.warning("tc_zero_anulado rows=%d", n_zero)
+    df["Tc_K"] = tc.where(tc > 0)
+    tc = df["Tc_K"]
     df["label_state"] = np.where(
         tc.notna() & (tc > 0), "superconductor",
         np.where(L.notna() & (L > 0), "confirmed_non_sc", "unidentified"))
