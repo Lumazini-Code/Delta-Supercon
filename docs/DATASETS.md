@@ -210,6 +210,39 @@ modelo enxerga — a estrutura (CIF) e/ou as propriedades que faltam; (3) se
 expandir, tem de ser com feature melhor (encoder de estrutura), não só mais
 linhas — a expansão para n≥9 (§0.3.1) só vale junto com isso.
 
+### 0.3.3 Quais features dão sinal (2026-12-24)
+
+Mesmo 5-fold CV nos 161 supercondutores, RF 200 árvores, alvo `log(Tc)`, MAE
+em log Tc; baseline de prever a média = 0,998 (`feature_sets_compare.py`, Job
+`6b2dacc3b24e6835cb65f94d`):
+
+| conjunto | dim | MAE | vs baseline |
+|---|---:|---:|---|
+| 12 propriedades | 12 | 0,893 ± 0,088 | −10% |
+| composição (frações elementares) | 118 | 0,990 ± 0,075 | ~0 |
+| estrutura (6 descritores do CIF) | 6 | 0,973 ± 0,054 | −2% |
+| props + comp | 130 | 0,892 ± 0,087 | igual a props |
+| props + struct | 18 | **0,862 ± 0,048** | −14% |
+| props + comp + struct | 136 | 0,861 ± 0,049 | igual a props+struct |
+
+**Composição não acrescenta nada** — sozinha empata com o baseline e somada às
+propriedades não muda o MAE. Descritores simples de estrutura (nº de átomos,
+volume/átomo, densidade, nº do grupo espacial, distância mínima e média ao
+vizinho) dão +3% sobre as propriedades. O eixo ainda não testado é o encoder de
+estrutura aprendido (CGCNN / MACE-MP-0; ARCHITECTURE.md §2) — com n=161 só o
+congelado (C) é viável.
+
+**Allen–Dynes agora é calculável e falha** (`allen_dynes_baseline.py`, Job
+`6b2dad641ba84414f290959c`): McMillan μ*=0,1 nos 156 de 161 com os dois
+valores → MAE em log Tc **4,203**, correlação com log Tc **−0,023**. Testar as
+duas unidades de `omega_log` (K e cm⁻¹) dá o mesmo. A causa é a proveniência
+(`check_lambda_wlog_sources.py`, Job `6b2dade1b24e6835cb65ff09`):
+`lambda` vem 160/161 da prioridade 20 (scquest) e `omega_log` vem 138/161 da
+prioridade 5 (jarvis_dft, o `modes` do JARVIS, Γ-only, proxy enviesado para
+cima); **137 dos 161 têm par misto** (λ scquest + ω_log jarvis) e `omega_log`
+do JARVIS chega a **0,1 K**. É o mismatch de fonte que o PROJECT.md §7 mandava
+validar antes de concluir: o baseline Allen–Dynes é ruído, não sinal.
+
 ### 0.4 Não processados
 
 **Estrutura + DFT (§1):**

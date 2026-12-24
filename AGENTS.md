@@ -841,3 +841,44 @@ sozinho o regime completo nao tem sinal (9% de ganho sobre prever a media).
 
 Nota do processo: o DATASETS.md tem 0.3.1 e 0.3.2; ao inserir 0.3.2 o bloco
 "Como foi feito" ficou orfao depois dela — mover de volta para dentro da 0.3.1.
+
+
+## Conjuntos de features no regime completo (2026-12-24)
+
+Mesmo 5-fold CV nos 161 supercondutores do `Delta-Supercon-distilled` (RF 200
+arvores, alvo `log(Tc)`, MAE em log Tc; baseline de prever a media = 0,998):
+`scripts/analysis/feature_sets_compare.py` (Job `6b2dacc3b24e6835cb65f94d`).
+
+| conjunto | dim | MAE | vs baseline |
+|---|---:|---:|---|
+| 12 propriedades | 12 | 0,893 +- 0,088 | -10% |
+| composicao (fracoes elementares) | 118 | 0,990 +- 0,075 | ~0 |
+| estrutura (6 descritores do CIF) | 6 | 0,973 +- 0,054 | -2% |
+| props + comp | 130 | 0,892 +- 0,087 | igual a props |
+| props + struct | 18 | 0,862 +- 0,048 | -14% |
+| props + comp + struct | 136 | 0,861 +- 0,049 | igual a props+struct |
+
+**Composicao (118 fracoes elementares) NAO acrescenta nada** — sozinha empata
+com o baseline e somada a props nao muda o MAE. Descritores simples de
+estrutura (num_sites, volume/atomo, densidade, numero do grupo espacial,
+distancia minima e media ao vizinho mais proximo) dao +3% em cima de props.
+O descritor de estrutura e o unico eixo que ainda nao foi testado de verdade
+e um encoder de estrutura aprendido (CGCNN / MACE-MP-0 congelado, ARCHITECTURE
+2); com n=161 o congelado (C) e o unico viavel, nao o do zero (A).
+
+**Allen-Dynes agora e calculavel e FALHA** (`scripts/analysis/allen_dynes_baseline.py`,
+Job `6b2dad641ba84414f290959c`): McMillan com mu*=0.1 nos 156 de 161 com os
+dois valores -> MAE em log Tc 4,203, mediana do |erro| 1,078, correlacao com
+log Tc **-0,023**. O teste das duas unidades de omega_log (K e cm^-1) da o
+mesmo. A causa esta na PROVENIENCIA (`check_lambda_wlog_sources.py`, Job
+`6b2dade1b24e6835cb65ff09`):
+- **lambda**: 160/161 vem da prioridade 20 (scquest, compilacao de literatura).
+- **omega_log**: 138/161 vem da prioridade 5 (jarvis_dft — o `modes` do JARVIS,
+  so o Gamma, proxy enviesado para cima) e 23 da scquest.
+- par (lambda=scquest, omega_log=jarvis) = 137 dos 161. So 23 tem os dois da
+  mesma fonte, e 1 da cerqueira_hydride.
+- omega_log do JARVIS tem min **0,1 K** (absurdo) e max 1002,5; mediana 178,3.
+Por isso o baseline Allen-Dynes e ruido: a formula junta lambda de uma fonte
+com omega_log de outra. E o mismatch que o `PROJECT` 7 mandava validar antes
+de concluir. Corolario: para a torre de fisica, usar so pares da MESMA fonte
+(ou normalizar por fonte) antes de dizer que a fisica nao tem sinal.
