@@ -701,6 +701,10 @@ def _scq_get(url, token=None, timeout=90, retries=3):
                 return r.read()
         except Exception as e:
             last = e
+            # 429 e cota diaria de CIF: retry nao resolve e prende o Job
+            # (23 mil CIFs x 3 tentativas com backoff). Falha na hora.
+            if "429" in str(e):
+                raise
             if attempt == retries:
                 break
             time.sleep(2 ** attempt)
@@ -765,13 +769,24 @@ def src_scquest(cache):
              sum(1 for v in best.values() if v[2]))
 
     # 4) CIF dos grupos que tem geometria (exige token)
+    # A conta tem cota DIARIA de CIF ("Daily CIF export limit reached; resets
+    # at 00:00 UTC", HTTP 429). Sem tratar isso o Job fica em retry e morre no
+    # timeout sem gravar nada: ao ver o 429 diario a fase de CIF para e o
+    # resto (escalares) e gravado.
+    cif_stop = {"hit": False}
+
     def cif_of(gid):
-        if not token:
+        if not token or cif_stop["hit"]:
             return ""
         try:
             return _scq_get("%s/cifs/%s.cif" % (SCQUEST_BASE, gid), token).decode(
                 "utf-8", "replace")
-        except Exception:
+        except Exception as e:
+            msg = str(e)
+            if "429" in msg:
+                cif_stop["hit"] = True
+                log.warning("scquest cota diaria de CIF esgotada; parando a "
+                            "fase de CIF (escalares seguem)")
             return ""
 
     rows = []
