@@ -58,8 +58,11 @@ import http.client
 import json
 import logging
 import re
+import ssl
 import sys
+import threading
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -77,8 +80,9 @@ YEAR_URL = BASE + "result.php?year=%d&format=json"
 CIF_URL = BASE + "%s.cif"
 
 YEARS = list(range(1920, 2027))
-WORKERS = 8          # medido: 8 threads = 8,6 CIF/s; 16 degrada
-WINDOW = 20000
+WORKERS = 8          # teto por Job; o COD cobra por conexao concorrente
+WINDOW = 5000        # 20 mil virava ~30 h com o handshake TLS nao reaproveitado
+LEGACY_WINDOW = 20000  # janela das partes antigas (nome pelo indice)
 
 PROPERTIES = [
     "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
@@ -165,16 +169,55 @@ def infer_family(reduced):
     return "other"
 
 
-def fetch(url, timeout=120, retries=4):
-    """GET com retry e backoff exponencial."""
+# Uma conexao TLS por thread, reaproveitada entre CIFs. O handshake do COD
+# custa ~5,5 s (TCP 0,23 s; TLS e o gargalo), e abrir conexao nova a cada CIF
+# — o que urllib.request.urlopen faz — limita a taxa a ~0,18 CIF/s com 2
+# threads. Medido com keep-alive, no mesmo servidor: 2,83 CIF/s (2 threads).
+_TLS = threading.local()
+
+
+def _conn(host, port):
+    """Conexao HTTPSKeep-alive da thread atual (cria na primeira chamada)."""
+    c = getattr(_TLS, "conn", None)
+    if c is None:
+        c = http.client.HTTPSConnection(host, port, timeout=60,
+                                        context=ssl.create_default_context())
+        _TLS.conn = c
+    return c
+
+
+def _drop_conn():
+    c = getattr(_TLS, "conn", None)
+    if c is not None:
+        try:
+            c.close()
+        except Exception:
+            pass
+    _TLS.conn = None
+
+
+def fetch(url, timeout=60, retries=4):
+    """GET com retry e backoff, reaproveitando a conexao TLS da thread.
+
+    Conexao morta pelo servidor levanta a cada request: nesse caso a conexao e
+    descartada e a proxima tentativa abre outra. Nao usa urllib porque ele
+    fecha a conexao a cada chamada.
+    """
+    u = urllib.parse.urlsplit(url)
     last = None
     for attempt in range(1, retries + 1):
         try:
-            req = urllib.request.Request(url, headers=UA)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read()
+            c = _conn(u.hostname, u.port or 443)
+            path = u.path + (("?" + u.query) if u.query else "")
+            c.request("GET", path, headers=UA)
+            r = c.getresponse()
+            body = r.read()
+            if r.status != 200:
+                raise IOError("HTTP %d" % r.status)
+            return body
         except Exception as e:
             last = e
+            _drop_conn()
             if attempt == retries:
                 break
             time.sleep(2 ** attempt)
@@ -591,15 +634,26 @@ def main():
     for i in range(0, len(ids), args.window):
         chunk = ids[i:i + args.window]
         # O nome leva o shard: com 5 Jobs em paralelo, todos comecariam em
-        # win=0 e escreveriam no mesmo part-0000.parquet, sobrescrevendo um ao
-        # outro. Com o sufixo, cada shard tem sua propria sequencia.
+        # i=0 e escreveriam no mesmo parquet, sobrescrevendo um ao outro.
+        # O sufixo e o OFFSET no shard, nao o indice da janela: as partes de
+        # 20 mil usavam o indice, entao com janela de 5 mil o indice 1
+        # passaria a apontar para outra faixa de ids e o --skip-existing
+        # pularia ids que nunca foram baixados.
         name = ("part-s" + format(shard_i, "02d") + "-"
-                + format(win, "04d") + ".parquet")
+                + format(i, "06d") + ".parquet")
         path_in_repo = "parts/" + SOURCE + "/" + name
-        if args.skip_existing and _part_exists(args.repo, path_in_repo):
-            log.info("janela ja existe, pulando %s", name)
-            win += 1
-            continue
+        # Partes antigas (janela de 20 mil, nome pelo indice): a faixa que elas
+        # cobrem ja foi baixada, entao a janela nova e pulada.
+        legacy = ("part-s" + format(shard_i, "02d") + "-"
+                  + format(i // LEGACY_WINDOW, "04d") + ".parquet")
+        if args.skip_existing:
+            found = _part_exists(args.repo, path_in_repo)
+            if not found:
+                found = _part_exists(args.repo, "parts/" + SOURCE + "/" + legacy)
+            if found:
+                log.info("janela ja existe, pulando %s (offset %d)", name, i)
+                win += 1
+                continue
         df = build_rows(chunk, workers=args.workers)
         if df.empty:
             log.warning("janela vazia %s", name)

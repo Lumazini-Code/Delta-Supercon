@@ -212,6 +212,57 @@ na mesma execução, então o bloqueio é do lado remoto. `scripts/tests/net_tes
 reproduz o diagnóstico de dentro de um Job. Quando isso acontecer, registrar a
 pendência e seguir para outra fonte — não insistir.
 
+### COD (Crystallography Open Database): taxa degrada com o tempo
+
+Medido nos 5 shards de 2026-12-22/23 (Jobs `6b2af458..6b2af461`, `--shard i/5`, 8 threads cada):
+
+- A taxa de CIF cai ao longo da execução: a 1ª janela fechou em **4253 s** (~4,7 CIF/s)
+  e a 3ª já estava em **~1,1 CIF/s** (18000/20000 em 19299 s no shard 0) — por isso
+  os 3,3 h esperados viraram **8 h** e o Job bateu o timeout de 8 h em ERROR.
+- O motivo é **contenção/proteção do servidor** do COD: cair de 4,7 para 1,1 CIF/s é
+  o mesmo padrão de "o servidor derruba a conexão sob rajada". Sonda local de
+  8 conexões em 2026-12-23 09:37 deu **~3,2 CIF/s** (10 de 64 falharam), ou seja o
+  servidor está vivo, só lento quando 40 conexões (5 shards × 8) martelam junto.
+- A taxa de falha também piora dentro da janela (0,4% no começo → 3,5% no fim).
+- **Todo progresso é durável por janela**: cada janela vira um commit
+  `parts/cod/part-sNN-XXXX.parquet`. Dos 5 shards, 10 janelas ficaram no Hub
+  (2 por shard) = **199.432 linhas** (mais a amostra `part-0000` de 4.788;
+  total das partes COD = 204.220). Cada shard tem ~105,6 mil ids, então foram
+  feitos 2 de ~6 janelas por shard (~38% dos 528.022 ids). A 3ª janela de cada
+  shard (~17–18 mil linhas já baixadas) se perdeu.
+- **Retomar com `--skip-existing`**, e com menos workers/shards por Job
+  (ex.: 2 shards × 4 threads) para não derrubar a taxa — o servidor cobra por
+  conexão concorrente.
+
+### COD: o gargalo real é o handshake TLS (medido 2026-12-23)
+
+- A 2ª tentativa (5 Jobs × 2 threads) deu **~5,4 s por CIF** (2000 CIFs em
+  10.839 s) — pior que os 8 h da 1ª. Medindo separadamente (§ abaixo):
+  o TCP ao COD fecha em 0,23 s e o **TLS leva 4–7 s** (controle no
+  huggingface.co: 0,03 s). O `fetch()` usava `urllib.request.urlopen`, que abre
+  **conexão TLS nova a cada CIF** — a taxa virava handshake, não dado.
+- Medido no mesmo servidor, 2 threads: urllib (conexão nova) **0,16 CIF/s**;
+  keep-alive **2,83 CIF/s** (40/40, zero falha). **~14×**.
+- **Corrigido em 2026-12-23**: `fetch()` agora usa um
+  `http.client.HTTPSConnection` por thread (thread-local, com `_drop_conn()` no
+  erro), e `WINDOW` caiu para 5000.
+- **O nome da parte passou de índice para OFFSET** (`part-sNN-000000.parquet (offset)`).
+  Com janela nova, o índice antigo apontaria para outra faixa de ids e o
+  `--skip-existing` pularia faixas nunca baixadas. O código também checa o nome
+  legado (`part-sNN-0000.parquet`, índice na janela de 20 mil) para pular o que
+  já existe.
+- **Lição geral**: ao medir taxa de download, separe `time_connect` de
+  `time_appconnect` (`curl -w`) antes de culpar o servidor.
+- **Medido depois do fix (5 Jobs × 2 threads, janela 5000, 5h30)**: a taxa
+  **não degrada** — oscila. 60 janelas fecharam com **3,21 CIF/s por shard**
+  (~25× o 0,18 da 2ª tentativa), alternando janelas rápidas (~950–1100 s ≈
+  4,5–5 CIF/s) e lentas (~2200–3200 s ≈ 1,6–2,3 CIF/s). As lentas são
+  **simultâneas nos 5 shards** (mesmo índice de janela, spread de 27–203 s
+  dentro de 1000–3000 s) — logo a oscilação é do **servidor**, não da nossa
+  concorrência, e não há deadlock. Duração correlaciona com falhas (r = 0,65).
+- 5 Jobs × 2 threads (10 conexões) é estável: 300 mil CIFs em 5h20, sem
+  timeout. Não reduzir mais.
+
 ## O canonical já usa o máximo de cada dataset
 
 Antes de concluir que uma fonte está "de fora" do banco principal, conferir se
@@ -234,3 +285,76 @@ rodar mais **ingest** (mais partes), não mexer no merge.
 
 Consequência prática: `omat24` e `matbench_phonons` não têm **nenhuma** fórmula
 nova (0 de 367.112 e 0 de 1.080). Consolidá-los só reescreve linhas existentes.
+
+## Merge canonical: o CIF não pode passar pela RAM nem pelo disco
+
+O COD trouxe 81 partes com **106,2 GB de `structure_cif` descomprimido**
+(210 KB por linha, mediana 33 KB, máximo 22 MB; o resto do repo soma 12 GB).
+Isso quebrou o `merge_datasets.py` de três formas, na ordem em que apareceram:
+
+1. **OOM no `cif_map`** — o dicionário `{formula: texto_cif}` da passada 2
+   passava dos 32 GB do `cpu-upgrade` (morreu com 2,97 M entradas) e também dos
+   **124 GB do `cpu-xl`** (`hf jobs hardware --format json` mostra 124 GB, não
+   1 TB — conferir antes de escolher flavor).
+2. **OOM com um `ParquetWriter` por balde** — centenas de baldes abertos, cada
+   um bufferizando um row group de CIF (~100 MB) → 32 GB de novo. Gravar balde
+   com `open(..., "ab")` + close por lote não segura memória.
+3. **Storage estourado (50 GB)** — `snapshot_download` de todas as partes (33 GB)
+   mais os CIFs em disco (106 GB crus, ~28 GB comprimidos) passam do limite do
+   flavor. O Job foi cancelado por storage, não por RAM.
+
+**O desenho que funciona** (medido 2026-12-23, Job `6b2c36f0`):
+
+- ler as partes **em streaming do Hub** (`HfFileSystem().open`), sem snapshot;
+- passada 2 grava o CIF em **baldes comprimidos (zlib nível 1, ~3,3×)** e os
+  **apaga** depois que a escrita consome o balde;
+- o bloco do canonical é dimensionado por **bytes de CIF** (`CIF_ROW_BUDGET` =
+  150 MB), não por linhas: o viewer do Hub recusa row group acima de 300 MB e
+  com 210 KB/linha 20 mil linhas dariam ~4 GB;
+- **`pa.default_memory_pool().release_unused()` + `gc.collect()` depois de cada
+  parte**: o pyarrow guarda o row group decodificado (~3 GB no COD) e não
+  devolve sozinho — sem isso a RAM do Job subiu de 9 a 24 GB em 10 partes. Com
+  o release, o processo fica em 4–6 GB.
+
+Lição geral: antes de mexer no flavor, medir o **bytes descomprimido por linha**
+do dado novo — o OOM não estava no número de linhas, estava no tamanho do
+`structure_cif` do COD.
+
+### A solução (2026-12-23): canonical em SHARDS commitados um a um
+
+Os baldes de CIF em disco também não cabem: o CIF vencedor soma ~100 GB crus
+(~35 GB comprimido) e o Job foi **evicted por storage (50 GB)** na parte
+437/692, com os baldes cheios antes de a escrita começar. Ler as partes em
+streaming não grava disco (conferido: delta de 0 MB em ~/.cache e /tmp).
+
+O jeito que roda: o canonical virou `canonical/part-NNNN.parquet`, **um shard
+por vez, commitado e apagado do disco na hora** — mesmo padrão do ingest do
+COD. O shard agrupa as linhas pela **parte de origem do CIF** (`cif_part`),
+lida uma vez em streaming; as linhas da parte saem com o CIF embutido.
+O corte é por **bytes de CIF** (`SHARD_BYTES` = 1,2 GB), não por linhas: um
+shard por parte daria 692 commits (o Hub limita a 256 commits/hora).
+
+Cuidados que a execução confirmou:
+- o row group do canonical fecha por `CIF_ROW_BUDGET` (150 MB) e não por
+  linhas — o viewer do Hub recusa acima de 300 MB e com 210 KB/linha 20 mil
+  linhas dariam 4 GB;
+- `pa.default_memory_pool().release_unused()` + `gc.collect()` por parte
+  mantém a RAM em 10–16 GB (o pool guarda o row group decodificado do COD);
+- o script apaga o layout antigo no Hub (`canonical.parquet` e shards de
+  execuções anteriores) antes de escrever, senão o viewer vê dois conjuntos;
+- o frontmatter do README aponta `path: canonical/*.parquet`.
+
+### Split do canonical: coluna vs split do load_dataset
+
+O canonical tem a coluna `split` (train/val/test), mas o frontmatter do card
+declarava **um** split só (`split: train` -> `canonical/*.parquet`), então
+`load_dataset` devolvia tudo em `train` e o test/val só apareciam filtrando a
+coluna. Corrigido em 2026-12-24 (para valer no próximo merge):
+
+- `_emit` reparte o buffer por `split` e grava `canonical/<split>/part-NNNN.parquet`
+  (os três arquivos vão num commit só — um commit por split triplicaria a
+  contagem contra o limite de 256 commits/hora do Hub);
+- o frontmatter declara os três splits: `train` -> `canonical/train/*.parquet`,
+  `val` -> `canonical/val/*.parquet`, `test` -> `canonical/test/*.parquet`;
+- a coluna `split` continua no dado (é o que o treino filtra) e o nome do split
+  no frontmatter é `val`, igual ao valor da coluna.

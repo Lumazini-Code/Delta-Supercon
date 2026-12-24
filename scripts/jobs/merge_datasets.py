@@ -45,6 +45,9 @@ Tecnicas de aceleracao ja medidas (ver docs/PIPELINE.md 3.10):
   - snapshot_download com 16 conexoes
   - loop Python na agregacao (groupby do pandas e 12x mais lento aqui)
   - escrita em blocos via ParquetWriter (pico de memoria = um bloco)
+  - o CIF NUNCA fica em memoria: e gravado em baldes por bloco de linha e
+    lido de volta so o balde do bloco que esta sendo escrito (118,5 GB de
+    structure_cif descomprimido, 106,2 GB so do COD)
 """
 
 from __future__ import annotations
@@ -55,6 +58,8 @@ import json
 import logging
 import os
 import re
+import gc
+import shutil
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -113,11 +118,32 @@ ZSTD_LEVEL = 1
 # linhas) gera row groups de ~1,4 GB descomprimidos e o dataset viewer do Hub
 # recusa ler acima de 300 MB. 20 mil linhas dao ~24 MB por row group.
 ROW_GROUP_ROWS = 20000
+# Linhas por bloco do arquivo temporario de CIF (passada 2). O CIF e grande
+# (mediana 33 KB), entao um bloco de 500 linhas ja e ~30 MB de texto.
+# Linhas por lote na leitura das partes na passada 2 (pico de RAM).
+CIF_BATCH_ROWS = 200
+# Orcamento de CIF por shard do canonical (commitado ao Hub). ~20 shards no
+# total em vez de uma parte por shard (limite de 256 commits/hora do Hub).
+SHARD_BYTES = 1200 * 2**20
+# Orcamento de bytes de CIF por row group do canonical. O dataset viewer do Hub
+# recusa row group acima de 300 MB descomprimidos ("Scan size limit exceeded");
+# 150 MB deixa folga para as outras 36 colunas.
+CIF_ROW_BUDGET = 150 * 2**20
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s",
                     stream=sys.stderr)
 log = logging.getLogger("merge")
+
+
+def _rss_gb():
+    """Pico/atual de RSS do processo, em GB (para o log de memoria)."""
+    try:
+        with open("/proc/self/statm") as f:
+            pages = int(f.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE") / 2**30
+    except Exception:
+        return -1.0
 
 
 def cgroup_cpus():
@@ -196,6 +222,13 @@ class State:
         self.l_max = None
         self.src_mask = None     # int32[n] bitmask de fontes
         self.part_of = None      # int32[n] indice da parte vencedora
+        # has_cif[n] e cif_prio[n]: a passada 2 precisa saber QUAIS formulas
+        # tem estrutura e de QUAL parte puxar o texto. Guardar isso em array
+        # evita manter o CIF em memoria (medido: 118,5 GB descomprimido em
+        # todas as partes, 106,2 GB so no COD).
+        self.has_cif = None
+        self.cif_prio = None
+        self.cif_part = None     # int32[n] parte que tem o CIF vencedor
 
     def _grow(self, need):
         """Realoca os arrays para caber `need` formulas.
@@ -233,12 +266,30 @@ class State:
                                ("tc_sq", np.float64, 0.0),
                                ("l_max", np.float64, np.nan),
                                ("src_mask", np.int32, 0),
-                               ("part_of", np.int32, -1)):
+                               ("part_of", np.int32, -1),
+                               ("has_cif", np.bool_, False),
+                               ("cif_prio", np.int16, DEFAULT_PRIORITY),
+                               ("cif_part", np.int32, -1)):
             a = getattr(self, name)
             na = np.full(cap, fill, dtype=dt)
             if a is not None:
                 na[:keep] = a[:keep]
             setattr(self, name, na)
+
+    def formula_of(self, idx):
+        """Formula do id (inverso de fid).
+
+        O cache e invalidado se o numero de formulas mudou: _grow nao mexe
+        nele, e usar uma lista de tamanho antigo leria indice errado.
+        """
+        inv = getattr(self, "_inv", None)
+        if inv is None or len(inv) != self.n:
+            inv = [""] * self.n
+            for f, i in self.fid.items():
+                if i < self.n:
+                    inv[i] = f
+            self._inv = inv
+        return inv[idx]
 
     def ids_for(self, formulas):
         """Mapeia formulas para ids, criando os novos."""
@@ -255,22 +306,37 @@ class State:
             out[i] = j
         return out
 
-    def merge_part(self, path, part_idx):
-        """Funde uma parte no estado (passada 1)."""
+    def merge_part(self, opener, part_idx):
+        """Funde uma parte no estado (passada 1).
+
+        Recebe um OPENER (callable -> file object), nao um Path: as partes sao
+        lidas em streaming do Hub, sem baixar as 33 GB para o disco do Job
+        (storage limitado a 50 GB). O opener e chamado a cada leitura porque
+        cada ParquetFile consome o arquivo desde o inicio.
+        """
         # Ler so as colunas que existem: 477 das 591 partes sao anteriores ao
         # has_cif, e pd.read_parquet(columns=...) levanta ArrowInvalid quando
         # pede uma coluna ausente.
         import pyarrow.parquet as pq
 
-        have = set(pq.ParquetFile(path).schema_arrow.names)
+        with opener() as fh:
+            have = set(pq.ParquetFile(fh).schema_arrow.names)
         cols = [c for c in DECISION_COLUMNS if c in have]
-        df = pd.read_parquet(path, columns=cols)
+        with opener() as fh:
+            df = pd.read_parquet(fh, columns=cols)
         if df.empty:
             return 0
         if "has_cif" not in df.columns:
-            df["has_cif"] = pd.read_parquet(
-                path, columns=["structure_cif"]
-            )["structure_cif"].astype(str).str.len().gt(0)
+            # Streaming: ler a coluna structure_cif de uma vez estouraria a
+            # memoria nas partes do COD (row group de 2,9 GB descomprimido).
+            flags = []
+            with opener() as fh:
+                for d in pq.ParquetFile(fh).iter_batches(
+                        batch_size=CIF_BATCH_ROWS,
+                        columns=["structure_cif"]):
+                    flags += [bool(c) for c in
+                              d.column(0).to_pylist()]
+            df["has_cif"] = np.array(flags[:len(df)], dtype=bool)
 
         formulas = df["formula_reduced"].astype(str).to_numpy()
         ok = np.array([bool(f) and f != "nan" for f in formulas])
@@ -329,9 +395,22 @@ class State:
 
         # Parte de origem (para o indice incremental).
         self.part_of[ids] = part_idx
+
+        # Marca quais formulas tem CIF e de qual prioridade ele veio: a passada
+        # 2 so le o texto do CIF das formulas marcadas e da parte vencedora.
+        if "has_cif" in df.columns:
+            hc = df["has_cif"].astype(bool).to_numpy()[ok]
+        else:
+            hc = np.zeros(len(ids), dtype=bool)
+        if hc.any():
+            take = hc & ((~self.has_cif[ids]) | (prio < self.cif_prio[ids]))
+            if take.any():
+                self.has_cif[ids[take]] = True
+                self.cif_prio[ids[take]] = prio[take]
+                self.cif_part[ids[take]] = part_idx
         return len(ids)
 
-    def to_frame(self, cif_map):
+    def to_frame(self):
         """Monta o DataFrame canonico a partir do estado coalescido."""
         n = self.n
         formulas = [None] * n
@@ -342,8 +421,11 @@ class State:
         for p in NUMERIC_PROPS:
             out[p] = self.val[p][:n]
         out["spacegroup"] = self.sg[:n]
-        out["structure_cif"] = [cif_map.get(f, "") for f in formulas]
-        out["has_cif"] = out["structure_cif"].astype(str).str.len().gt(0)
+        # O texto do CIF NAO entra aqui: sao 118,5 GB descomprimidos (106,2 GB
+        # so do COD). A coluna e preenchida na escrita, bloco a bloco, pelo
+        # arquivo de baldes da passada 2.
+        out["structure_cif"] = ""
+        out["has_cif"] = self.has_cif[:n]
 
         cnt = self.tc_cnt[:n]
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -389,77 +471,73 @@ class State:
         return out
 
 
-def collect_cif(path, winners):
-    """Passada 2: devolve as linhas com CIF desta parte.
+def _list_parts(repo):
+    """Lista as partes do repo sem baixar nada (só o nome no Hub)."""
+    from huggingface_hub import HfApi
 
-    winners: formula -> row_idx (indice da linha dentro da parte).
+    files = HfApi().list_repo_files(repo_id=repo, repo_type="dataset")
+    return sorted(f for f in files
+                  if f.startswith("parts/") and f.endswith(".parquet"))
+
+
+def _fetch_part(repo, remote, dest):
+    """Baixa UMA parte para dest, reaproveitando o cache do Hub.
+
+    O snapshot_download de todas as partes (33 GB) + os CIFs em disco estoura
+    o storage de 50 GB do flavor. Baixar uma por vez e apagar depois mantém o
+    disco em ~uma parte.
     """
-    if not winners:
-        return None
-    df = pd.read_parquet(path, columns=["formula_reduced", "structure_cif"])
-    idx = sorted(set(winners.values()))
-    return df.iloc[idx]
+    from huggingface_hub import hf_hub_download
 
-
-def _collect_task(task):
-    path, winners = task
-    return collect_cif(path, winners)
+    p = hf_hub_download(repo_id=repo, repo_type="dataset", filename=remote)
+    shutil.copyfile(p, dest)
+    return dest
 
 
 def consolidate(repo, holdout_family, seed, workers, full=False):
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import HfApi
 
     t0 = time.monotonic()
-    log.info("baixando partes de %s", repo)
-    local = snapshot_download(repo, repo_type="dataset",
-                              allow_patterns="parts/*/*.parquet",
-                              max_workers=DOWNLOAD_WORKERS)
-    local = Path(local)
-    parts = sorted(local.glob("parts/*/*.parquet"))
-    log.info("partes=%d workers=%d", len(parts), workers)
+    log.info("partes de %s (uma por vez, sem snapshot)", repo)
+    part_files = _list_parts(repo)
+    n_parts = len(part_files)
+    log.info("partes=%d workers=%d", n_parts, workers)
 
     st = State()
     st._grow(1024)
 
     # ---- passada 1: coalesce por coluna ----
     t1 = time.monotonic()
-    cif_loc = {}
     import pyarrow.parquet as pq
+    from huggingface_hub import HfFileSystem
 
-    for i, p in enumerate(parts):
-        n = st.merge_part(p, i)
+    fs = HfFileSystem()
+    prefix = "datasets/" + repo + "/"
+
+    def opener(remote):
+        """Abre a parte em streaming do Hub (sem baixar para o disco)."""
+        return fs.open(prefix + remote, "rb")
+
+    for i, remote in enumerate(part_files):
+        st.merge_part(lambda: opener(remote), i)
         if (i + 1) % 50 == 0:
             log.info("passada 1: %d/%d partes formulas=%d %.0fs",
-                     i + 1, len(parts), st.n, time.monotonic() - t1)
+                     i + 1, n_parts, st.n, time.monotonic() - t1)
     log.info("passada 1 concluida formulas=%d em %.0fs",
              st.n, time.monotonic() - t1)
 
     out = Path("/tmp/final")
     out.mkdir(parents=True, exist_ok=True)
 
-    # ---- passada 2: materializa o CIF das formulas que tem estrutura ----
-    t2 = time.monotonic()
-    cif_map = {}
-    for i, p in enumerate(parts):
-        have = set(pq.ParquetFile(p).schema_arrow.names)
-        if "structure_cif" not in have:
-            continue
-        d = pd.read_parquet(p, columns=["formula_reduced", "structure_cif"])
-        for f, c in zip(d["formula_reduced"].astype(str).to_numpy(),
-                        d["structure_cif"].to_numpy()):
-            if c and f not in cif_map:
-                cif_map[f] = c
-        if (i + 1) % 50 == 0:
-            log.info("passada 2: %d/%d partes cif=%d %.0fs",
-                     i + 1, len(parts), len(cif_map), time.monotonic() - t2)
-    log.info("passada 2 concluida cif=%d em %.0fs", len(cif_map),
-             time.monotonic() - t2)
-
-    df = st.to_frame(cif_map)
+    df = st.to_frame();
     log.info("frame montado linhas=%d mem=%.2f GB", len(df),
              df.memory_usage(deep=True).sum() / 2**30)
+    # cif_part[id] diz de qual parte vem o CIF vencedor daquela formula. E o
+    # que permite escrever o canonical em shards: cada shard agrupa as linhas
+    # cujo CIF veio da mesma parte, entao a parte e lida UMA vez e o shard sai
+    # com o CIF embutido, commitado e apagado do disco na hora.
+    cif_part = st.cif_part[:st.n].copy()
     st = None
-    cif_map = None
 
     # ---- rotulos ----
     tc = pd.to_numeric(df["Tc_K"], errors="coerce")
@@ -489,6 +567,11 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
     def mask(row):
         m = 0
         for i, prop in enumerate(PROPERTIES):
+            # structure_cif nao esta no df (so e lido na escrita): usa has_cif.
+            if prop == "structure_cif":
+                if bool(row.get("has_cif")):
+                    m |= 1 << i
+                continue
             v = row.get(prop)
             if v is None:
                 continue
@@ -502,7 +585,8 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
     df["missingness_mask"] = [mask(r) for r in df.to_dict(orient="records")]
 
     def tier(row):
-        hs = isinstance(row.get("structure_cif"), str) and bool(row["structure_cif"].strip())
+        # has_cif, nao o texto: o CIF so e lido na escrita do parquet.
+        hs = bool(row.get("has_cif"))
         n = sum(1 for p_ in ("band_gap", "e_above_hull", "debye_T",
                              "formation_energy", "bulk_modulus")
                 if pd.notna(row.get(p_)))
@@ -552,31 +636,179 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
     failed = [k for k, v in gate.items() if isinstance(v, dict) and v.get("ok") is False]
     log.info("gate failed=%s", failed)
 
-    # ---- escrita ----
-    # Em blocos, nao num to_parquet unico. O default do pandas e 1.048.576
-    # linhas por row group; com 1.468 bytes/linha isso da ~1,4 GB descomprimido
-    # por row group, e o dataset viewer do Hub recusa ler acima de 300 MB
-    # ("Scan size limit exceeded"). Com ROW_GROUP_ROWS=20000 cada row group
-    # fica em ~24 MB. E o mesmo tamanho que o ingest.py usa nas partes.
-    pq = out / "canonical.parquet"
-    keep = [c for c in CANONICAL_COLUMNS if c in df.columns]
-    df = df[keep]
+    # ---- escrita incremental: um shard por parte, commitado na hora ----
+    # O CIF vencedor soma ~100 GB crus (o COD sozinho tem 106 GB de
+    # structure_cif descomprimido, 210 KB por linha). Gravar tudo em disco antes
+    # de commitar estoura o storage de 50 GB do flavor: o Job foi evicted na
+    # parte 437/692 com os baldes .zbin cheios. Aqui o canonical e dividido em
+    # shards por PARTE DE ORIGEM do CIF (cif_part): cada parte e lida uma vez,
+    # em streaming do Hub, e os shards dela saem com o CIF embutido, sao
+    # commitados e apagados do disco na sequencia. O disco fica com um shard.
     import pyarrow as pa
     import pyarrow.parquet as pqw
+    from huggingface_hub import CommitOperationAdd
 
-    writer = None
-    for i in range(0, len(df), ROW_GROUP_ROWS):
-        blk = df.iloc[i:i + ROW_GROUP_ROWS]
-        tbl = pa.Table.from_pandas(blk, preserve_index=False)
-        if writer is None:
-            writer = pqw.ParquetWriter(pq, tbl.schema, compression="zstd",
-                                       compression_level=ZSTD_LEVEL)
-        writer.write(tbl)
-    if writer is not None:
-        writer.close()
-    log.info("parquet linhas=%d bytes=%d row_groups=%d",
-             len(df), pq.stat().st_size,
-             pqw.ParquetFile(pq).metadata.num_row_groups)
+    keep = [c for c in CANONICAL_COLUMNS if c in df.columns]
+    df = df[keep]
+    shards = out / "shards"
+    if shards.exists():
+        shutil.rmtree(shards)
+    shards.mkdir(parents=True, exist_ok=True)
+    api = HfApi()
+
+    # Linhas do canonical agrupadas pela parte que tem o seu CIF. As formulas
+    # sem CIF (cif_part < 0) nao precisam de parte: vao num shard proprio com
+    # structure_cif vazio.
+    has_cif = df["has_cif"].to_numpy() if "has_cif" in df.columns else None
+    grp = np.where(has_cif, cif_part, -1) if has_cif is not None else \
+        np.full(len(df), -1, dtype=np.int32)
+    by_part = {}
+    for row_id in range(len(df)):
+        by_part.setdefault(int(grp[row_id]), []).append(row_id)
+    log.info("escrita: %d linhas, %d partes de origem, %d sem CIF",
+             len(df), len([k for k in by_part if k >= 0]), len(by_part.get(-1, [])))
+
+    # Limpa o layout anterior no Hub: os shards de uma execucao passada e o
+    # canonical.parquet unico. Sem isso o viewer do Hub ve dois conjuntos e os
+    # shards antigos se misturam aos novos.
+    try:
+        from huggingface_hub import CommitOperationDelete
+        existing = api.list_repo_files(repo_id=repo, repo_type="dataset")
+        old = [f for f in existing
+               if f == "canonical.parquet" or f.startswith("canonical/")]
+        if old:
+            del_ops = [CommitOperationDelete(path_in_repo=f) for f in old]
+            api.create_commit(repo_id=repo, repo_type="dataset",
+                              operations=del_ops,
+                              commit_message="merge canonico: remove layout antigo"
+                                             " (%d arquivos)" % len(old))
+            log.info("removidos %d arquivos do layout antigo", len(old))
+    except Exception as e:
+        log.warning("limpeza do layout antigo falhou: %s", str(e)[:120])
+
+    n_shards = 0
+    cif_filled = 0
+    # Orcamento por shard: o Hub limita a 256 commits/hora por repo e uma parte
+    # por shard passaria disso (sao 692 partes). Os shards sao cheios ate
+    # SHARD_BYTES de CIF, entao sao ~20 commits no total.
+    buf_rows = []      # linhas (row_id)
+    buf_cifs = []      # CIF correspondente
+    buf_bytes = 0
+    buf_part = -1
+
+    def _emit(part_i, row_ids, cifs):
+        """Grava um arquivo por split e commita ao Hub.
+
+        O split e uma COLUNA do canonical, mas o load_dataset so enxerga
+        splits de verdade se cada um tiver o seu arquivo. O buffer mistura
+        splits (o corte e por bytes de CIF), entao ele e repartido em
+        canonical/<split>/part-NNNN.parquet.
+        """
+        nonlocal n_shards
+        by_split = {}
+        for r, c in zip(row_ids, cifs):
+            by_split.setdefault(str(df.at[r, "split"]), []).append((r, c))
+        # Um commit por buffer com os arquivos dos tres splits: um commit por
+        # split triplicaria a contagem e o Hub limita a 256 commits/hora.
+        ops = []
+        for sp in sorted(by_split):
+            pairs = by_split[sp]
+            ids = [p[0] for p in pairs]
+            cs = [p[1] for p in pairs]
+            sub = df.iloc[ids].copy()
+            sub["structure_cif"] = cs
+            path = shards / ("canonical-%s-%04d.parquet" % (sp, n_shards))
+            # Row group por BYTES de CIF, nao por linhas: o viewer do Hub recusa
+            # acima de 300 MB descomprimidos e o CIF do COD tem mediana de 33 KB
+            # (210 KB/linha de media) — 20 mil linhas dariam ~4 GB.
+            writer = None
+            start, acc = 0, 0
+            for k, c in enumerate(cs):
+                acc += len(c)
+                if acc >= CIF_ROW_BUDGET or k == len(cs) - 1:
+                    blk = sub.iloc[start:k + 1]
+                    tbl = pa.Table.from_pandas(blk, preserve_index=False)
+                    if writer is None:
+                        writer = pqw.ParquetWriter(path, tbl.schema,
+                                                   compression="zstd",
+                                                   compression_level=ZSTD_LEVEL)
+                    writer.write(tbl)
+                    del blk, tbl
+                    pa.default_memory_pool().release_unused()
+                    start, acc = k + 1, 0
+            if writer is not None:
+                writer.close()
+            nbytes = path.stat().st_size
+            ops.append(CommitOperationAdd(
+                path_in_repo="canonical/%s/part-%04d.parquet" % (sp, n_shards),
+                path_or_fileobj=str(path)))
+            n_shards += 1
+            log.info("shard %d (%s): linhas=%d bytes=%d mem=%.1fGB %.0fs",
+                     n_shards, sp, len(ids), nbytes, _rss_gb(),
+                     time.monotonic() - t0)
+        if ops:
+            api.create_commit(repo_id=repo, repo_type="dataset", operations=ops,
+                              commit_message="canonical shards %d: %d linhas"
+                                             % (n_shards, len(row_ids)))
+            for op in ops:
+                Path(op.path_or_fileobj).unlink(missing_ok=True)
+
+    def _add(part_i, row_ids, cifs):
+        """Acumula no shard corrente; fecha quando o orcamento estoura.
+
+        O shard agrupa linhas de varias partes de origem (o corte e por bytes
+        de CIF): um shard por parte daria 692 commits, acima do limite de 256
+        commits/hora do Hub.
+        """
+        nonlocal buf_bytes, buf_part
+        buf_rows.extend(row_ids)
+        buf_cifs.extend(cifs)
+        buf_bytes += sum(len(c) for c in cifs)
+        if buf_bytes >= SHARD_BYTES:
+            _emit(part_i, buf_rows, buf_cifs)
+            buf_rows.clear(); buf_cifs.clear(); buf_bytes = 0
+
+    # Formulas sem CIF primeiro (nao dependem de ler parte nenhuma).
+    if -1 in by_part:
+        ids = by_part.pop(-1)
+        _add(-1, ids, [""] * len(ids))
+
+    for i, remote in enumerate(part_files):
+        row_ids = by_part.get(i)
+        if not row_ids:
+            continue
+        want = {}
+        for r in row_ids:
+            want[str(df.at[r, "formula_reduced"])] = r
+        got = {}
+        with opener(remote) as fh:
+            pf = pq.ParquetFile(fh)
+            for d in pf.iter_batches(batch_size=CIF_BATCH_ROWS,
+                                     columns=["formula_reduced",
+                                              "structure_cif"]):
+                for f, c in zip(d.column(0).to_pylist(),
+                                d.column(1).to_pylist()):
+                    r = want.get(str(f))
+                    if r is not None and c and r not in got:
+                        got[r] = c
+                del d
+                pa.default_memory_pool().release_unused()
+        cifs = [got.get(r, "") for r in row_ids]
+        cif_filled += sum(1 for c in cifs if c)
+        _add(i, row_ids, cifs)
+        del got, want, cifs
+        pa.default_memory_pool().release_unused()
+        gc.collect()
+        if (i + 1) % 25 == 0:
+            log.info("escrita parte %d/%d cif=%d shards=%d mem=%.1fGB %.0fs",
+                     i + 1, n_parts, cif_filled, n_shards, _rss_gb(),
+                     time.monotonic() - t0)
+
+    if buf_rows:
+        _emit(-1, buf_rows, buf_cifs)
+
+    log.info("shards=%d cif=%d em %.0fs", n_shards, cif_filled,
+             time.monotonic() - t0)
 
     audit = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -603,17 +835,17 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
     (out / "README.md").write_text(render_readme(audit), encoding="utf-8")
 
     # ---- publicacao ----
-    # Sem isto o Job roda e o resultado fica so em /tmp, que morre com o
-    # container. O commit leva os quatro arquivos de uma vez (o Hub limita a
-    # 256 commits/hora por repo).
+    # Os shards ja foram commitados um a um em canonical/. Aqui vao so os
+    # arquivos de prova (audit, sample, README), num commit unico.
     from huggingface_hub import CommitOperationAdd
 
     ops = [CommitOperationAdd(path_in_repo=f.name, path_or_fileobj=str(f))
-           for f in [pq, out / "audit.json", out / "sample.jsonl",
+           for f in [out / "audit.json", out / "sample.jsonl",
                      out / "README.md"]]
     HfApi().create_commit(repo_id=repo, repo_type="dataset", operations=ops,
                           commit_message="merge canonico: " + str(len(df))
-                                         + " linhas")
+                                         + " linhas em " + str(n_shards)
+                                         + " shards")
     log.info("publicado em %.0fs total", time.monotonic() - t0)
     return audit
 
@@ -622,12 +854,19 @@ def render_readme(audit):
     # O frontmatter YAML declara que o dataset e o canonical.parquet. Sem ele o
     # dataset viewer do Hub varre TODOS os parquet do repo — inclusive as 591
     # partes de parts/ — e reporta 13,4 M linhas em vez de 3,7 M.
+    # Um split por diretorio: o load_dataset so cria splits de verdade quando
+    # cada um tem o seu arquivo. A coluna `split` continua no dado (e o que o
+    # treino filtra), mas agora `ds["test"]` tambem existe.
     L = ["---",
          "configs:",
          "- config_name: default",
          "  data_files:",
          "  - split: train",
-         "    path: canonical.parquet",
+         "    path: canonical/train/*.parquet",
+         "  - split: val",
+         "    path: canonical/val/*.parquet",
+         "  - split: test",
+         "    path: canonical/test/*.parquet",
          "---",
          "",
          "# Delta-SuperCon — dataset canonico", "",
