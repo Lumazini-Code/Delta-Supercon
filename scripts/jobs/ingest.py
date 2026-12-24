@@ -40,7 +40,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+# scripts/jobs/ingest.py -> a raiz do repo e parents[2] (parents[1] e scripts/).
+ROOT = Path(__file__).resolve().parents[2]
 RAW = ROOT / "data" / "raw"
 STAGE = ROOT / "data" / "hub"
 LOG_DIR = ROOT / "logs"
@@ -364,6 +365,27 @@ def src_foundry():
     return finalize_part(out, "foundry_superconductivity", "stanev-2018", sha)
 
 
+# 1 cm^-1 em kelvin (h c / k_B).
+CM1_TO_K = 1.438776877
+
+
+def omega_log_from_modes(modes):
+    """omega_log (K) a partir das frequencias de fonon do JARVIS (cm^-1).
+
+    omega_log = exp(mean(ln w)) sobre os modos positivos. O JARVIS traz os
+    modos so no ponto Gamma, entao o valor sai enviesado para cima (o omega_log
+    real e a media sobre a zona de Brillouin): e PROXY, nao valor DFPT.
+    Modos negativos (instabilidade dinamica) sao descartados; sem nenhum modo
+    positivo devolve None.
+    """
+    if not isinstance(modes, list):
+        return None
+    w = [v for v in modes if isinstance(v, (int, float)) and v > 0]
+    if not w:
+        return None
+    return float(np.exp(np.mean(np.log(w))) * CM1_TO_K)
+
+
 def src_jarvis():
     path = RAW / "jarvis" / "jdft_3d-9-24-2025.json"
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -374,6 +396,7 @@ def src_jarvis():
     from pymatgen.core import Lattice, Structure
 
     rows = []
+    n_wlog = 0
     with Heartbeat("jarvis: estrutura"):
         for rec in data:
             red = reduce_formula(rec.get("formula"))
@@ -388,6 +411,9 @@ def src_jarvis():
                 cif = st.to(fmt="cif")
             except Exception:
                 cif = ""
+            wlog = omega_log_from_modes(rec.get("modes"))
+            if wlog is not None:
+                n_wlog += 1
             rows.append({
                 "formula_reduced": red,
                 "spacegroup": str(rec.get("spg_number") or ""),
@@ -399,7 +425,9 @@ def src_jarvis():
                 "shear_modulus": rec.get("shear_modulus_gv"),
                 "eps_static": rec.get("epsx"),
                 "magmom": rec.get("magmom_outcar"),
+                "omega_log": wlog,
             })
+    log.info("jarvis omega_log de modes", extra=ctx(rows=len(rows), com_omega_log=n_wlog))
     df = pd.DataFrame(rows)
     for c in NUMERIC_PROPS:
         if c in df.columns:
@@ -611,6 +639,15 @@ def upload_part(df, source):
     chunks = [df.iloc[i:i + CHUNK_ROWS] for i in range(0, n, CHUNK_ROWS)]
     log.info("parte dividida", extra=ctx(source=source, rows=n, chunks=len(chunks)))
 
+    # Partes antigas no Hub que nao serao regravadas (ex.: o part-000 unico de
+    # antes do fatiamento): sem isso o merge le as duas versoes e duplica a
+    # fonte. Apaga so o que sobra depois de enviar os pedacos novos.
+    new_names = {"part-" + format(i, "04d") + ".parquet"
+                 for i in range(len(chunks))}
+    old_remote = [f for f in api.list_repo_files(REPO, repo_type="dataset")
+                  if f.startswith("parts/" + source + "/")
+                  and f.split("/")[-1] not in new_names]
+
     for i, chunk in enumerate(chunks):
         p = out_dir / ("part-" + format(i, "04d") + ".parquet")
         chunk.to_parquet(p, index=False, compression="zstd")
@@ -632,6 +669,16 @@ def upload_part(df, source):
                 if attempt == 3:
                     raise
                 time.sleep(5 * attempt)
+    if old_remote:
+        from huggingface_hub import CommitOperationDelete
+
+        api.create_commit(
+            repo_id=REPO, repo_type="dataset",
+            operations=[CommitOperationDelete(path_in_repo=f) for f in old_remote],
+            commit_message="ingest " + source + ": remove " + str(len(old_remote))
+                           + " parte(s) antiga(s)")
+        log.info("partes antigas removidas do Hub",
+                 extra=ctx(source=source, n=len(old_remote), files=old_remote))
     log.info("parte enviada ao Hub", extra=ctx(source=source, chunks=len(chunks)))
     return out_dir
 

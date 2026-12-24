@@ -358,3 +358,18 @@ coluna. Corrigido em 2026-12-24 (para valer no próximo merge):
   `val` -> `canonical/val/*.parquet`, `test` -> `canonical/test/*.parquet`;
 - a coluna `split` continua no dado (é o que o treino filtra) e o nome do split
   no frontmatter é `val`, igual ao valor da coluna.
+
+## JARVIS: omega_log sai de `modes` (medido 2026-12-24)
+
+O `jdft_3d-9-24-2025.json` (93.902 registros, já em `data/raw/jarvis/`) traz
+`modes` — frequências de fônon no Γ, em cm⁻¹ — para 13.910 materiais.
+`omega_log = exp(mean(ln ω))` sobre os modos positivos dá **13.836** fórmulas
+(mediana 152,9 cm⁻¹ ≈ 220 K). É **proxy** (Γ-only, enviesado para cima), não
+valor DFPT; modos negativos (instabilidade dinâmica) são descartados.
+
+Dois bugs achados no caminho, corrigidos:
+- `ROOT = Path(__file__).resolve().parents[1]` no `ingest.py` apontava para
+  `scripts/` desde que o arquivo foi para `scripts/jobs/` — é `parents[2]`.
+- `upload_part` apagava as partes antigas só no disco local: o `part-000`
+  único ficava no Hub junto com os `part-0000..N` novos e o merge lia as duas
+  versões. Agora apaga no Hub o que não foi regravado.

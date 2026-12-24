@@ -106,39 +106,77 @@ Estado: ✅ canonical · 🟡 digest (partes no Hub, fora do canonical) · ⬜ n
 
 ## 2. Fônons e acoplamento elétron-fônon (torre 2)
 
-- ⬜ **Materials Project Phonon Database v1.1** — 26.413 compostos, 85 GB,
-  Zenodo (registro 20196565). Fônons, DOS, propriedades térmicas.
-- ⬜ **PhononDB (Togo)** — base de fônons de primeira ordem (phonopy);
-  phonondb.org agrega OQMD, MP e Alexandria.
-- ⬜ **Phonix** — ~20.000 compostos não metálicos/não magnéticos, fônons
-  anharmônicos (v2026.03.28.1).
-- 🟡 **Temperatura de Debye** — disponível no AFLOW (modelo quase-harmônico de
-  Toher et al. 2014). Digerido (`aflow_debye`, 18 linhas no canonical), mas
-  `debye_T` tem `missing_rate = 0.9987`: na prática não há dado.
-- ⬜ **λ e ω_log**: **não existe banco aberto em escala**. O que há são benchmarks
-  pequenos (ex.: `kunyuan/dfpt-lambda-benchmark`, 21 materiais com λ
-  experimental vs DFPT) e cálculos DFPT/EPW caso a caso. É o buraco real do
-  plano: λ e ω_log teriam de ser calculados (10²–10⁵ core-hours por material)
-  ou extraídos de literatura.
+Avaliação feita em 2026-12-24 (medições próprias; onde não confirmado, marcado).
+
+| Fonte | Tamanho | O que dá | Veredito |
+|---|---|---|---|
+| **JARVIS-DFT `modes`** (já baixado) | 13.910 de 93.902 registros | frequências de fônon no Γ; ω_log calculável para **10.778 fórmulas** | **fazer primeiro** — custo zero, maior ganho por esforço |
+| **JARVIS `edos_pdos`** | 48.469 materiais | DOS eletrônico (a coluna `DOS_EF`, hoje 100% ausente) | segundo, mesmo caminho |
+| **phonondb.org** (NSF, novo) | **4.000 materiais** | API JSON aberta: `debye_temperature`, `max_frequency`, `gruneisen`, `kappa_total`, `average_lifetime` | barato e imediato |
+| **MP Phonon DB v1.1** | 26.413 compostos, 85 GB | fônons, DOS, propriedades térmicas | o grande; Zenodo bloqueia o IP local (403 Anubis) → só via HF Job |
+| **Phonix** | ~20.000 compostos | fônons anharmônicos, 6.800 com condutividade térmica | nicho (hidretos de alta pressão); baixa prioridade |
+| **λ e ω_log** | — | **não existe banco aberto em escala** | ver §2.2 |
+
+### 2.1 ω_log sai do JARVIS `modes` (medido 2026-12-24)
+
+O `jdft_3d-9-24-2025.json` (93.902 registros, já em `data/raw/jarvis/`) traz a
+coluna `modes` — as frequências de fônon no ponto Γ, em cm⁻¹ — para **13.910**
+materiais. Calculando ω_log = exp(mean(ln ω)) sobre os modos positivos:
+
+- **10.778 fórmulas** com ω_log; mediana 152,9 cm⁻¹ ≈ 220 K;
+- 610 de 3.972 modos amostrados são negativos (instabilidade dinâmica) — o
+  cálculo descarta esses modos, então a fórmula precisa de pelo menos um modo
+  positivo;
+- o mesmo arquivo tem `Tc_supercon` para 1.056 materiais;
+- cruzando com os rótulos de Tc de todas as fontes (14.184 fórmulas):
+  **381 fórmulas com ω_log + Tc**.
+
+**Ressalva:** `modes` é Γ-only, então ω_log sai enviesado para cima (o ω_log
+real é média sobre a zona de Brillouin). Serve como **proxy**, não como valor
+DFPT — tem de ir marcado em `prop_sources` e não pode ser tratado como medida.
+
+### 2.2 λ e ω_log: o buraco real
+
+Não há base aberta em escala. O que existe, medido:
+
+- **`kunyuan/dfpt-lambda-benchmark`** (GitHub) — **276 casos, 123 materiais
+  únicos**, com `lambda_ref` e `omega_log_K` (264 dos 276). É benchmark de
+  agente, não dataset de treino; serve como **validação**.
+- **JARVIS-SuperconDB** (figshare 21370572, 9,4 MB) — 165 materiais 2D com
+  cálculo de acoplamento elétron-fônon (McMillan–Allen–Dynes). Figshare dá 403
+  do IP local; HF Job alcança (foi assim com o MP dump).
+- **Inversão de Allen–Dynes** — com Tc e ω_log, λ sai de
+  `Tc = (ω_log/1.2)·exp(−1.04(1+λ)/(λ−μ*(1+0.62λ)))`. Daria λ para as 381
+  fórmulas. **Mas é circular**: λ derivado de Tc não pode entrar como feature
+  de um modelo que prevê Tc (vazamento). Só serve como rótulo fraco da torre de
+  física, marcado e fora do caminho de predição.
+- **DFPT/EPW** — 10²–10⁵ core-hours por material (o próprio benchmark diz).
+  Não escala; no máximo para algumas centenas escolhidas por valor de
+  informação.
 
 ## 3. Supercondutividade (rótulos e Tc)
 
-- ✅ **SuperCon (NIMS)** — maior base de supercondutores experimentais; ~16.400
-  compostos após a limpeza de Stanev et al. (2018). Disponível no MDR do NIMS
-  (doi 10.48505/nims.3739), subconjuntos "óxido/metal" e "orgânico";
-  **exclui hidretos de alta pressão**.
-- ✅ **3DSC (Sommer et al., Scientific Data 2023)** — SuperCon + estrutura
-  cristalina: **3DSC_MP** = 5.759 entradas / 5.773 estruturas; **3DSC_ICSD** =
-  9.150 entradas / 86.490 estruturas. Figshare doi 10.6084/m9.figshare.c.6914407.v1;
-  código em github.com/aimat-lab/3DSC.
-- ⬜ **UCI Superconductivity Data (Hamidieh 2018)** — 21.263 supercondutores com
-  81 features + Tc (sem estrutura cristalina).
-- ⬜ **Zhang et al.** — 5.713 entradas SuperCon+ICSD.
-- ⬜ **OSC-Superconductor** (Hugging Face, FINAL-Bench) — desafio de
-  supercondutividade d-wave em materiais 2D, 1K–10K entradas.
-- ⬜ Hugging Face: `shreyaspullehf/superconductor-3dsc`,
-  `shreyaspullehf/superconductor-dataset`, `atom-int-team/materials-project`,
-  `colabfit/*`.
+| Fonte | Medição (2026-12-24) | Veredito |
+|---|---|---|
+| ✅ **SuperCon (NIMS)** | 55.492 linhas em partes; 14.079 fórmulas com Tc | já no canonical |
+| ✅ **3DSC (Sommer et al. 2023)** | 3DSC_MP 11.546 linhas; 3DSC_ICSD 86.490 | já no canonical |
+| ⬜ **UCI (Hamidieh 2018)** | 21.263 linhas, 15.542 materiais, 15.295 fórmulas reduzidas. Overlap com `supercon_mdr`: 12.186; **novas: 3.109** | vale, mas é composição pura (sem CIF) → `has_cif=False`. Ganho modesto. |
+| ⬜ **Zhang et al. (5.713)** | SuperCon + ICSD | **pular** — redundante com `3dsc_icsd` (9.150 entradas / 86.490 estruturas) e herda a licença comercial do ICSD |
+| ⬜ **OSC-Superconductor** (FINAL-Bench) | 8,7K linhas (active 2,0K / candidates 4,8K / submissions 2,0K). Colunas `t_ev`, `U_ev`, `A_dwave`, `sc_relevance` — modelo de Hubbard efetivo, **sem Tc e sem CIF**. Licença CC-BY-NC-4.0 | **não serve** — outro problema físico (d-wave, bicamadas torcidas), sem rótulo de Tc. No máximo teste OOD. |
+| ⬜ `shreyaspullehf/superconductor-3dsc` | 5.773 linhas = 3DSC_MP (4041/866/866) | **redundante** — já temos `3dsc_mp` |
+| ⬜ `shreyaspullehf/superconductor-dataset` | 1.086 documentos + 12.795 pares de busca semântica | texto, não material. Fora do escopo. |
+| ✅ `atom-int-team/materials-project` | já ingerido como `mp_train` (210.579 linhas, 7 partes) | era o bug do `source="?"` — corrigido em 2026-12-24 |
+| ⬜ `colabfit/*` | conversões de JARVIS/MP/OQMD | redundante |
+
+### 3.1 Ordem de execução (2026-12-24)
+
+1. **ω_log + debye_T do JARVIS `modes`** — zero download, 10.778 fórmulas.
+2. **DOS_EF do JARVIS `edos_pdos`** — 48.469 materiais.
+3. **phonondb.org** — 4.000, API JSON.
+4. **MP Phonon DB v1.1** — via HF Job.
+5. **UCI** — 3.109 Tc novos, sem estrutura.
+6. **λ** — ingerir os dois conjuntos pequenos (165 + 123) como validação; decidir
+   se a inversão de Allen–Dynes entra como rótulo fraco marcado.
 
 ## 4. Leitura para o plano
 
