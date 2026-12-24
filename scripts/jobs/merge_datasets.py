@@ -120,9 +120,12 @@ SOURCE_PRIORITY = {
     # depois das fontes com estrutura para nao sobrescrever Tc medido com
     # estrutura por um rotulo de composicao.
     "uci": 19,
+    # SCQuest (MaterialsAtlas): compilacao de literatura com lambda, wlog_K,
+    # pressure_GPa e Tc ate 473 K. Entra depois das bases de DFT grandes.
+    "scquest": 20,
 }
 DEFAULT_PRIORITY = 99
-N_SOURCES = 20          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
+N_SOURCES = 21          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
 
 # Colunas lidas na passada 1: as propriedades + o que decide Tc e a fonte.
 # pressure_GPa entra aqui e e coalescida como Tc (max entre fontes): ela nao

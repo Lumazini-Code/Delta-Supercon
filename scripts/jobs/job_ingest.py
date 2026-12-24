@@ -25,6 +25,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import sys
 import tarfile
@@ -669,6 +670,148 @@ def src_uci(cache):
     return finalize_part(out, "uci", "uci-hamidieh-2018", sha)
 
 
+# --------------------------------------------------------------------------
+# SCQuest (MaterialsAtlas): lambda, wlog_K, pressure_GPa e Tc ate 473 K
+# --------------------------------------------------------------------------
+# API publica aberta (lista e detalhe sem login); o CIF e o export.csv exigem
+# o Bearer token da conta (localStorage mtoolbox.authToken -> SCQUEST_TOKEN).
+# /api/stats: 52.459 grupos, 58.357 resultados de Tc, pressao 0-600 GPa.
+#
+# A lista (/api/structures?limit=100&page=N) da 100 por pagina (525 paginas) e
+# NAO traz os escalares; eles vem do detalhe (/api/structures/<id>), ~14 req/s
+# com 8 threads -> 52.459 grupos em ~1 h. O CIF sai em /scquest/cifs/<id>.cif.
+#
+# Tc_kind: 73% dos registros sao 'calc' (Tc previsto por DFT, nao medido).
+# So o 'exp' entra em Tc_K: o merge deriva label_state de Tc_K > 0, entao
+# gravar um Tc calculado como se fosse medido contaminaria os rotulos. As
+# propriedades (lambda, omega_log, pressao) entram de qualquer registro.
+SCQUEST_BASE = "https://materialsatlas.org/scquest"
+SCQUEST_WORKERS = 8
+
+
+def _scq_get(url, token=None, timeout=90, retries=3):
+    hdr = {"User-Agent": UA["User-Agent"]}
+    if token:
+        hdr["Authorization"] = "Bearer " + token
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=hdr)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            last = e
+            if attempt == retries:
+                break
+            time.sleep(2 ** attempt)
+    raise last
+
+
+def src_scquest(cache):
+    from concurrent.futures import ThreadPoolExecutor
+
+    token = os.environ.get("SCQUEST_TOKEN", "").strip()
+    log.info("scquest token=%s", "sim" if token else "nao (sem CIF)")
+
+    # 1) lista paginada (100 por pagina)
+    ids = []
+    page = 1
+    while True:
+        raw = _scq_get("%s/api/structures?limit=100&page=%d" % (SCQUEST_BASE, page))
+        d = json.loads(raw)
+        items = d.get("results") or []
+        ids += [x["id"] for x in items]
+        if len(items) < 100 or len(ids) >= int(d.get("total") or 0):
+            break
+        page += 1
+    log.info("scquest grupos=%d", len(ids))
+
+    # 2) detalhe de cada grupo (traz os registros com os escalares)
+    def detail(gid):
+        try:
+            return json.loads(_scq_get("%s/api/structures/%s" % (SCQUEST_BASE, gid)))
+        except Exception as e:
+            log.warning("scquest detalhe falhou %s: %s", gid, str(e)[:80])
+            return None
+
+    recs = []
+    done = 0
+    with ThreadPoolExecutor(max_workers=SCQUEST_WORKERS) as ex:
+        for d in ex.map(detail, ids):
+            done += 1
+            if d:
+                recs.extend(d.get("records") or [])
+            if done % 2000 == 0:
+                log.info("scquest detalhes=%d/%d registros=%d", done, len(ids), len(recs))
+    log.info("scquest registros=%d", len(recs))
+
+    # 3) agrega por formula: o canonical e uma linha por formula. Vence o
+    # registro experimental de maior Tc; sem experimental, o de maior lambda.
+    best = {}
+    for r in recs:
+        red = reduce_formula(r.get("reduced_formula") or r.get("formula"))
+        if not red:
+            continue
+        tc = r.get("Tc_K")
+        is_exp = (r.get("Tc_kind") == "exp") and isinstance(tc, (int, float)) and tc > 0
+        lam = r.get("lambda_value")
+        key = (1 if is_exp else 0, tc if is_exp else 0.0,
+               lam if isinstance(lam, (int, float)) else -1.0)
+        cur = best.get(red)
+        if cur is None or key > cur[0]:
+            best[red] = (key, r, is_exp)
+
+    log.info("scquest formulas=%d (exp=%d)", len(best),
+             sum(1 for v in best.values() if v[2]))
+
+    # 4) CIF dos grupos que tem geometria (exige token)
+    def cif_of(gid):
+        if not token:
+            return ""
+        try:
+            return _scq_get("%s/cifs/%s.cif" % (SCQUEST_BASE, gid), token).decode(
+                "utf-8", "replace")
+        except Exception:
+            return ""
+
+    rows = []
+    for red, (_k, r, is_exp) in best.items():
+        rows.append({
+            "formula_reduced": red,
+            "spacegroup": str(r.get("spacegroup_number") or ""),
+            "structure_cif": "",
+            "Tc_K": r.get("Tc_K") if is_exp else None,
+            "pressure_GPa": r.get("pressure_GPa"),
+            "lambda": r.get("lambda_value"),
+            "omega_log": r.get("wlog_K"),
+            "e_above_hull": None,
+            "_cif_id": r.get("id") if r.get("geometry_cif") else None,
+        })
+    log.info("scquest linhas=%d com cif_id=%d", len(rows),
+             sum(1 for x in rows if x["_cif_id"]))
+
+    if token:
+        cif_ids = [x["_cif_id"] for x in rows if x["_cif_id"]]
+        with ThreadPoolExecutor(max_workers=SCQUEST_WORKERS) as ex:
+            cifs = list(ex.map(cif_of, cif_ids))
+        it = iter(cifs)
+        for x in rows:
+            if x["_cif_id"]:
+                x["structure_cif"] = next(it, "")
+        log.info("scquest cifs=%d", sum(1 for c in cifs if c))
+
+    df = pd.DataFrame(rows)
+    for c in NUMERIC_PROPS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    out = empty_frame(len(df))
+    for c in df.columns:
+        if c in out.columns:
+            out[c] = df[c].values
+    sha = hashlib.sha256(json.dumps(sorted(best)).encode()).hexdigest()
+    return finalize_part(out, "scquest", "scquest-2026-12-24", sha)
+
+
 def src_aflow(cache):
     from huggingface_hub import hf_hub_download
     p = hf_hub_download("foundry-ml/dataset_debyet_aflow",
@@ -825,6 +968,7 @@ SOURCES = {
     "phonondb": src_phonondb,
     "mp_phonon": src_mp_phonon,
     "uci": src_uci,
+    "scquest": src_scquest,
     "aflow": src_aflow,
     "foundry": src_foundry,
     "mp_toolkit": src_mp_toolkit,
