@@ -109,6 +109,11 @@ def infer_family(reduced):
         return "heavy_fermion"
     if "C" in elems and not ({"O"} & elems) and len(elems) <= 3:
         return "carbon"
+    # Hidreto: H sem C e sem O (LuH, LaH10, H3S). Sem esta regra caem em
+    # "other" e o split por familia nao consegue esconde-los; O fica de fora
+    # porque hidroxido/agua nao e hidreto.
+    if "H" in elems and "C" not in elems and "O" not in elems:
+        return "hydride"
     if "O" in elems:
         return "oxide"
     return "other"

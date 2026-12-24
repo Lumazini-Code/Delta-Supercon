@@ -121,8 +121,12 @@ DEFAULT_PRIORITY = 99
 N_SOURCES = 19          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
 
 # Colunas lidas na passada 1: as propriedades + o que decide Tc e a fonte.
+# pressure_GPa entra aqui e e coalescida como Tc (max entre fontes): ela nao
+# e uma "propriedade" do PROPERTIES (nao tem bit no missingness_mask), mas
+# precisa ser lida na passada 1 — antes ficava fora e o to_frame escrevia NaN
+# fixo, entao 100% do canonical saia sem pressao.
 DECISION_COLUMNS = ["formula_reduced", "source", "has_cif", "Tc_K",
-                    "Tc_censoring_L"] + NUMERIC_PROPS + ["spacegroup"]
+                    "Tc_censoring_L", "pressure_GPa"] + NUMERIC_PROPS + ["spacegroup"]
 
 DOWNLOAD_WORKERS = 16
 ZSTD_LEVEL = 1
@@ -208,6 +212,11 @@ def infer_family(reduced):
         return "organic"
     if "C" in elems and not ({"O"} & elems) and len(elems) <= 3:
         return "carbon"
+    # Hidreto: H sem C e sem O. Sem esta regra os hidretos (LuH, LaH10, H3S)
+    # caem em "other" e o split por familia nao consegue esconde-los; O fica
+    # de fora porque hidroxido/agua nao e hidreto.
+    if "H" in elems and "C" not in elems and "O" not in elems:
+        return "hydride"
     if "O" in elems:
         return "oxide"
     return "other"
@@ -241,6 +250,12 @@ class State:
         self.has_cif = None
         self.cif_prio = None
         self.cif_part = None     # int32[n] parte que tem o CIF vencedor
+        # pressao maxima medida (GPa) e a prioridade da fonte que a deu: o
+        # to_frame escrevia NaN fixo e 100% do canonical saia sem pressao.
+        self.press_max = None
+        self.press_prio = None
+        # tc_prio[n]: prioridade da fonte que deu o Tc (para prop_sources).
+        self.tc_prio = None
 
     def _grow(self, need):
         """Realoca os arrays para caber `need` formulas.
@@ -281,7 +296,10 @@ class State:
                                ("part_of", np.int32, -1),
                                ("has_cif", np.bool_, False),
                                ("cif_prio", np.int16, DEFAULT_PRIORITY),
-                               ("cif_part", np.int32, -1)):
+                               ("cif_part", np.int32, -1),
+                               ("press_max", np.float64, np.nan),
+                               ("press_prio", np.int16, DEFAULT_PRIORITY),
+                               ("tc_prio", np.int16, DEFAULT_PRIORITY)):
             a = getattr(self, name)
             na = np.full(cap, fill, dtype=dt)
             if a is not None:
@@ -396,9 +414,28 @@ class State:
             np.add.at(self.tc_sum, ids[has_tc], tc[has_tc])
             np.add.at(self.tc_cnt, ids[has_tc], 1)
             np.add.at(self.tc_sq, ids[has_tc], tc[has_tc] ** 2)
+            # Prioridade da fonte que deu o Tc (menor vence): vai para o
+            # prop_sources, senao nao da para saber de onde veio o rotulo.
+            curp = self.tc_prio[ids[has_tc]]
+            better = prio[has_tc] < curp
+            if better.any():
+                self.tc_prio[ids[has_tc][better]] = prio[has_tc][better]
         has_L = ~np.isnan(L)
         if has_L.any():
             np.fmax.at(self.l_max, ids[has_L], L[has_L])
+
+        # Pressao: maior valor entre as fontes (como L), com prioridade.
+        if "pressure_GPa" in df.columns:
+            pr = pd.to_numeric(df["pressure_GPa"], errors="coerce").to_numpy()[ok]
+            has_pr = ~np.isnan(pr) & (pr > 0)
+            if has_pr.any():
+                cur = self.press_max[ids[has_pr]]
+                curp = self.press_prio[ids[has_pr]]
+                take = np.isnan(cur) | (pr[has_pr] > cur) | (prio[has_pr] < curp)
+                if take.any():
+                    sel = ids[has_pr][take]
+                    self.press_max[sel] = pr[has_pr][take]
+                    self.press_prio[sel] = prio[has_pr][take]
 
         # Fontes: bitmask por prioridade.
         bits = np.array([1 << min(int(p), N_SOURCES - 1) for p in prio],
@@ -461,7 +498,9 @@ class State:
         out["also_in"] = also
         out["source"] = best
 
-        # prop_sources: qual fonte deu cada propriedade.
+        # prop_sources: qual fonte deu cada propriedade. Tc e pressao entram
+        # tambem: sem isso nao da para saber de onde veio o rotulo (o campo
+        # source e a fonte de maior prioridade que contribuiu QUALQUER coisa).
         ps = []
         for i in range(n):
             parts = []
@@ -470,13 +509,19 @@ class State:
                     parts.append(p + ":" + str(int(self.prio[p][i])))
             if self.sg[i]:
                 parts.append("spacegroup:" + str(int(self.sg_prio[i])))
+            if cnt[i] > 0:
+                parts.append("Tc_K:" + str(int(self.tc_prio[i])))
+            if not np.isnan(self.press_max[i]):
+                parts.append("pressure_GPa:" + str(int(self.press_prio[i])))
             ps.append(";".join(parts))
         out["prop_sources"] = ps
 
         out["source_version"] = ""
         out["source_hash"] = ""
-        out["pressure_GPa"] = np.nan
-        out["pressure_state"] = "absent"
+        out["pressure_GPa"] = self.press_max[:n]
+        out["pressure_state"] = np.where(
+            ~np.isnan(self.press_max[:n]) & (self.press_max[:n] > 0),
+            "measured", "absent")
         out["tc_flags"] = ""
         out["split"] = ""
         out["family_holdout"] = False
