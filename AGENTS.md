@@ -773,3 +773,46 @@ de CIF (`CIF_ROW_BUDGET` = 150 MB) e card com frontmatter `configs/data_files`
 Armadilha: `logging` NAO aceita `flush=True` (`Logger._log() got an unexpected
 keyword argument 'flush'`) — isso e so do `print`. O primeiro Job morreu na
 primeira linha de log.
+
+
+## Expandir o regime completo: o que mede e o que custa (2026-12-24)
+
+Medido no canonical do merge `6b2d8feb` (scripts `scripts/analysis/profile_missing_groups.py`,
+`measure_power.py`, `measure_shortcut.py`).
+
+**Faixas por numero de propriedades numericas preenchidas** (o regime
+completo = 12):
+
+| n_props | linhas | sc | sc no teste | lambda |
+|---:|---:|---:|---:|---:|
+| 12 | 1.088 | 161 | 18 | 1.088 |
+| 11 | 3.381 | 164 | 21 | 583 |
+| 10 | 3.170 | 127 | 14 | 789 |
+| 9 | 7.822 | 122 | 35 | 2.047 |
+| 8 | 6.214 | 116 | 20 | 802 |
+| >=9 | 15.461 | 574 | 88 | 4.507 |
+
+O que falta e quase sempre **lambda**: em n=11, 2.798 de 3.381 tem SO lambda
+faltando (82,8%); em n=10 as combinacoes sao lambda+debye_T (1.269) e
+lambda+omega_log (619); em n=9 e lambda+debye_T+phonon_freq (4.929). Ou seja,
+expandir traz de volta justamente a propriedade escassa.
+
+**O atalho medido (o numero que decide).** Regressao logistica com SO os 12
+bits de ausencia prevendo superconductor: AUC de teste **0,960** no dataset
+inteiro, **0,707** em n_props>=9, 0,716 em n_props>=8; so com n_props (1
+numero) 0,874 no inteiro e 0,627 em n>=9. Restringir ao regime completo
+zera esse atalho (a mascara e constante); expandir para n>=9 o reabre em
+0,707 — entao **todo AUC de classificacao em n>=9 tem de ser comparado com
+esse piso**; se empata, o ganho e atalho.
+
+**Poder estatistico.** log(Tc) do regime completo: n=161, media 0,914, sd
+1,296; no teste (18 sc) sd 1,026. Meia-largura do IC95 da media
+(reamostragem normal, proxy para o ruido): n=18 +-0,58; 40 +-0,39; 60 +-0,32;
+100 +-0,25; 161 +-0,19; 300 +-0,14; 600 +-0,11. Com 18 sc no teste o criterio
+do PREREG (IC95 do bootstrap pareado excluindo zero) nao distingue encoder
+nenhum — a diferenca teria de ser maior que ~46% relativo.
+
+**Decisao que decorre**: so expandir para **n>=9** (3,6x mais sc, 4,1x mais
+lambda, 15.461 linhas) com loss mascarada; nao para n=11 isolado (aumenta sc
+161->164 e deixa lambda faltando em 82,8%). Antes disso, curva de aprendizado
+no regime completo.

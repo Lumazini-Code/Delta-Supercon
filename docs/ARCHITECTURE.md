@@ -75,7 +75,12 @@ aponta onde o primeiro mudaria a decisão.
   mascarar duas colunas não gera representação de física.
 - O padrão de ausência é MNAR (o próprio `docs/PROJECT.md` §2.1 avisa): o token
   "ausente" vira atalho de família. SSL sobre dados MNAR aprende o atalho mais
-  rápido que a física.
+  rápido que a física. **Medido (2026-12-24)**: regressão logística com só os 12
+  bits de ausência prevendo `superconductor` dá **AUC 0,960** no dataset
+  inteiro (4,1 M linhas) e 0,707 em `n_props` ≥ 9; só com `n_props` (um número)
+  0,874. É o teto do atalho: todo modelo de classificação tem de ser comparado
+  contra esse piso, e no regime completo (12 propriedades) a máscara é constante,
+  então o atalho não existe. Ver `docs/DATASETS.md` §0.3.1.
 
 ### O que fazer em vez disso (em ordem)
 

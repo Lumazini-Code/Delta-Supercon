@@ -59,7 +59,10 @@ parâmetro é a causa.
   inteiro: a métrica tem de cair para o acaso. Se não cair, há vazamento.
 - **Ablação de missingness** (já no docs/PROJECT.md §2.1): trocar o padrão de
   ausência e ver quanto o score muda. Se muda muito, o atalho é o missingness,
-  não a física.
+  não a física. **Piso medido (2026-12-24)**: só os 12 bits de ausência prevendo
+  `superconductor` dão AUC 0,960 no dataset inteiro e 0,707 em n_props ≥ 9 —
+  todo AUC de classificação tem de ser comparado contra esse número. Ver
+  `docs/DATASETS.md` §0.3.1.
 - **Múltiplas comparações.** Se testamos 20 propriedades e 7 famílias, algum
   resultado "significativo" aparece por acaso. Corrigir (Bonferroni, Benjamini–
   Hochberg) ou pré-registrar uma métrica primária.

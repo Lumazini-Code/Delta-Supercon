@@ -126,6 +126,42 @@ esse atalho. Com 0,56% de `lambda` no canonical, esse subconjunto tem 1.088
 linhas — pequeno, mas é o que existe; e serve para dimensionar o corte caso o
 dataset de treino real fique pequeno.
 
+**Expandir para as faixas vizinhas?** Medido em 2026-12-24 (scripts
+`scripts/analysis/profile_missing_groups.py`, `measure_power.py`,
+`measure_shortcut.py`):
+
+| n_props | linhas | supercondutores | sc no teste | `lambda` |
+|---:|---:|---:|---:|---:|
+| 12 (completo) | 1.088 | 161 | 18 | 1.088 |
+| 11 | 3.381 | 164 | 21 | 583 |
+| 10 | 3.170 | 127 | 14 | 789 |
+| 9 | 7.822 | 122 | 35 | 2.047 |
+| 8 | 6.214 | 116 | 20 | 802 |
+| ≥9 (cumulativo) | 15.461 | 574 | 88 | 4.507 |
+
+O que falta é quase sempre `lambda`: em n=11, 2.798 de 3.381 têm **só**
+`lambda` faltando (82,8%); em n=10 as combinações são `lambda`+`debye_T`
+(1.269) e `lambda`+`omega_log` (619); em n=9 é `lambda`+`debye_T`+
+`phonon_freq` (4.929). Ou seja, expandir traz de volta a propriedade escassa.
+
+**O atalho (o número que decide)**: regressão logística com **só os 12 bits de
+ausência** prevendo `superconductor` dá AUC de teste **0,960** no dataset
+inteiro, **0,707** em n_props ≥ 9, 0,716 em ≥ 8; só com `n_props` (um número)
+0,874 no inteiro e 0,627 em ≥ 9. No regime completo a máscara é constante, então
+o atalho não existe; expandir para ≥ 9 o reabre em 0,707 — **todo AUC de
+classificação em ≥ 9 deve ser comparado com esse piso**.
+
+**Poder estatístico**: log(Tc) do regime completo (n=161) tem média 0,914 e
+sd 1,296; no teste (18 sc) sd 1,026. Meia-largura do IC 95% da média para
+n = 18 / 40 / 60 / 100 / 161 / 300 / 600: ±0,58 / 0,39 / 0,32 / 0,25 / 0,19 /
+0,14 / 0,11. Com 18 supercondutores no teste o critério do PREREG (IC 95% do
+bootstrap pareado excluindo zero) não distingue encoder nenhum — a diferença
+teria de ser maior que ~46% relativo.
+
+**Decisão que decorre**: expandir só para **n ≥ 9** (3,6× mais sc, 4,1× mais
+`lambda`, 15.461 linhas) e com loss mascarada — não para n=11 isolado. Antes,
+a curva de aprendizado no regime completo (§0.3.2).
+
 **Como foi feito** (`scripts/jobs/distill_complete.py`, Job
 `6b2d9dc5b24e6835cb65b208`, 84 s). O canonical tem 25,9 GB de parquet (106 GB
 de `structure_cif` descomprimido); varrer tudo para achar 1.088 linhas seria

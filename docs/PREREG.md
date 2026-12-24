@@ -194,6 +194,8 @@ quê, e se o resultado foi afetado.
 |---|---|---|---|
 | 2026-12-22 | **O dataset mudou de escala**: de 18.470 linhas (execução local de 2026-12-21) para **3.723.512** (canonical no Hub, 13 fontes, gate 4/4). Os números da §2 estão congelados na execução antiga e **não valem mais**. | O pipeline passou a rodar em HF Jobs e o canonical foi reconstruído com 13 fontes (Alexandria 2,6 M, GNoME 520 mil, OQMD 455 mil, MP dump 108 mil, COD 4.267, ...). | **Sim** — todos os n do §2, os splits e as contagens por família mudaram. O pré-registro precisa ser refeito sobre o dataset novo antes do primeiro treino. |
 | 2026-12-22 | Nova família `organic` (9.739 linhas) e coluna `is_organic`; 6.145 linhas mudaram de família (oxide/other/carbon → organic). | O `infer_family` classificava qualquer fórmula com O como `oxide`, pegando 2.112 orgânicos. | Sim — muda a estratificação por família e o holdout. |
+| 2026-12-24 | **O dataset passou a 24 fontes e 4.102.672 linhas**, `Tc_K = 0` anulado (3.848 linhas; `tc_stats` 21.716 → 17.868, média 26,9 → 32,8 K). Criado `Delta-Supercon-distilled` (1.088 linhas com as 12 propriedades completas). | Merge `6b2d8feb`; novas fontes scdb, htsc2025, cerqueira_hydride; correção do zero em `finalize_part`/`merge_datasets`. | Sim — todos os n do §2 são de 2026-12-22 e não valem mais; o regime completo tem 1.088 linhas (18 sc no teste). |
+| 2026-12-24 | **O limiar X do atalho de missingness (§8) foi parcialmente medido**: a AUC só com os 12 bits de ausência é 0,960 no dataset inteiro e 0,707 em n_props ≥ 9; só com `n_props` é 0,874 / 0,627. | `scripts/analysis/measure_shortcut.py`. | Ainda não — o X da ablação continua a declarar; este é o teto do atalho, não a ablação. |
 
 ## 10. Reprodutibilidade
 
