@@ -519,9 +519,15 @@ class State:
         out["source_version"] = ""
         out["source_hash"] = ""
         out["pressure_GPa"] = self.press_max[:n]
+        # Mesma regra do finalize_part do ingest: measured quando ha pressao,
+        # ambient para supercondutor sem pressao medida, absent no resto.
+        # label_state ainda nao existe aqui (o consolidate o cria depois do
+        # filtro de Tc implausivel); cnt > 0 e o mesmo criterio de
+        # supercondutor, e o consolidate recalcula o estado no fim.
         out["pressure_state"] = np.where(
             ~np.isnan(self.press_max[:n]) & (self.press_max[:n] > 0),
-            "measured", "absent")
+            "measured",
+            np.where(cnt > 0, "ambient", "absent"))
         out["tc_flags"] = ""
         out["split"] = ""
         out["family_holdout"] = False
@@ -612,6 +618,13 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
         df.loc[bad, "Tc_K"] = np.nan
         df.loc[bad, "label_state"] = "unidentified"
     log.info("rotulos %s", df["label_state"].value_counts().to_dict())
+
+    # pressure_state depois do filtro de Tc implausivel: quem perdeu o rotulo
+    # deixa de ser "ambient" e volta a "absent".
+    df["pressure_state"] = np.where(
+        pd.to_numeric(df["pressure_GPa"], errors="coerce").fillna(0) > 0,
+        "measured",
+        np.where(df["label_state"] == "superconductor", "ambient", "absent"))
 
     # ---- familia, material_id, mascara, tier ----
     df["family"] = df["formula_reduced"].map(infer_family)
