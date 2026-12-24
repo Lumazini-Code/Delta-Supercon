@@ -535,3 +535,16 @@ nosso caso é permanente, porque o índice é grande demais (25,9 GB de parquet,
 cliente por fórmula, família, fonte, tier, CIF, Tc e nº de propriedades
 preenchidas. Números conferidos contra o audit: 4.547 com CIF, 1.568 tier A,
 926 com ≥7 props, 2 com Tc > 150.
+
+## SCQuest: cota DIARIA de CIF (2026-12-24)
+
+O endpoint `/scquest/cifs/<id>.cif` tem **cota diária por conta**: ao estourar
+devolve **HTTP 429** com `{"error": "Daily CIF export limit reached; resets at
+00:00 UTC", "remaining": 0}`. Lista, detalhe e `/api/me` continuam 200 — o
+limite é só do CIF.
+
+O `_scq_get` fazia 3 retries com backoff em 429: com 23.489 CIFs o Job ficou
+1h50 sem log (NET I/O 0) e morreria no timeout sem gravar nada. Corrigido:
+429 falha na hora e a fase de CIF para, gravando os escalares (lambda,
+omega_log, pressure_GPa, Tc) que não dependem da cota. Para pegar os CIFs,
+rodar de novo depois das 00:00 UTC.
