@@ -18,10 +18,12 @@ Três estados possíveis por fonte, e a diferença importa:
 O `audit.json` é a fonte autoritativa do primeiro estado; a listagem de
 `parts/*/*.parquet` é a do segundo.
 
-### 0.1 No canonical (20 fontes, 4.102.650 linhas)
+### 0.1 No canonical (24 fontes, 4.102.672 linhas)
 
-Do `audit.json` gerado em 2026-12-24T16:57:27Z (merge `6b2d4347`, 50 min em
-cpu-upgrade). Gate 4/4. 120 shards em `canonical/{train,val,test}/`.
+Do `audit.json` gerado em 2026-12-24T22:15:06Z (merge `6b2d8feb`, 2414 s em
+cpu-upgrade, `--full`). Gate 4/4. 120 shards em `canonical/{train,val,test}/`.
+Este merge inclui `scdb`, `htsc2025` e `cerqueira_hydride` e anula `Tc_K = 0`
+(ver §0.3).
 
 | Fonte | Linhas no canonical | Partes no Hub | Cobertura |
 |---|---:|---:|---|
@@ -41,15 +43,19 @@ cpu-upgrade). Gate 4/4. 120 shards em `canonical/{train,val,test}/`.
 | AFLOW | 29 | 22 (7,2 MB) | **bloqueio por IP** — ver §3.8.1 |
 | AFLOW Debye | 18 | (idem) | **na prática vazio** |
 | phonondb | 2 | 1 (0,5 MB) | 4.000 linhas ingeridas; 2 é o que ganha no coalesce |
+| HTSC-2025 | 17 | 1 (39 KB) | 140 estruturas (CIF + spacegroup), `Tc_K` vazio — tc previsto por DFT |
+| SCDB | 5 | 1 (41 KB) | 842 fórmulas experimentais ingeridas; 5 é o que ganha no coalesce |
 
 **Fontes ingeridas que não aparecem em `source`**: `jarvis_edos` (55.659
 linhas), `mp_phonon` (26.413), `phonondb` (4.000), `scquest` (42.337),
-`mp_train` (210.579). O campo `source` é a fonte de **menor prioridade
-numérica** que contribuiu qualquer coisa — se a fórmula já existe em
-`mp_dump`/`mp_train`, o crédito vai para ela. As propriedades entram pelo
-coalesce (é o que se vê no salto de `debye_T` e `phonon_freq`).
+`mp_train` (210.579), `cerqueira_hydride` (59 hidretos com `lambda`,
+`omega_log` e `e_above_hull` — todas as fórmulas já existiam). O campo
+`source` é a fonte de **menor prioridade numérica** que contribuiu qualquer
+coisa — se a fórmula já existe em `mp_dump`/`mp_train`, o crédito vai para
+ela. As propriedades entram pelo coalesce (é o que se vê no salto de
+`debye_T` e `phonon_freq`).
 
-Total de partes no Hub: **701 arquivos, 30,5 GB**.
+Total de partes no Hub: **704 arquivos, 24 fontes**.
 
 ### 0.2 Digest feito, fora do canonical
 
@@ -62,33 +68,72 @@ Total de partes no Hub: **701 arquivos, 30,5 GB**.
 
 | propriedade | preenchida | % | antes (2026-12-22) |
 |---|---:|---:|---:|
-| `DOS_EF` | 39.828 | 0,97% | **0%** |
-| `omega_log` | 32.615 | 0,79% | **0%** |
-| `lambda` | 23.119 | 0,56% | **0%** |
-| `phonon_freq` | 24.122 | 0,59% | 0,03% |
-| `debye_T` | 15.973 | 0,39% | 0,12% |
-| `pressure_GPa` | 777 | 0,02% | 0 (bug) |
-| `magmom` | — | 73,3% | 79,9% |
-| `band_gap` | — | 82,0% | 90,1% |
-| `e_above_hull` | — | 90,5% | 99,4% |
-| `formation_energy` | — | 90,4% | 99,5% |
-| `spacegroup`, `structure_cif` | — | 100% | 100% |
+| `eps_static` | 44.309 | 1,08% | 1,19% |
+| `DOS_EF` | 39.796 | 0,97% | **0%** |
+| `omega_log` | 32.821 | 0,80% | **0%** |
+| `bulk_modulus`, `shear_modulus` | 24.616 | 0,60% | 0,66% |
+| `phonon_freq` | 24.206 | 0,59% | 0,03% |
+| `lambda` | 22.975 | 0,56% | **0%** |
+| `debye_T` | 16.000 | 0,39% | 0,12% |
+| `magmom` | 3.008.489 | 73,3% | 79,9% |
+| `band_gap` | 3.364.601 | 82,0% | 90,1% |
+| `formation_energy` | 3.710.046 | 90,4% | 99,5% |
+| `e_above_hull` | 3.712.098 | 90,5% | 99,4% |
+| `spacegroup`, `structure_cif` | 4.102.672 | 100% | 100% |
 
-`pressure_state`: measured 777 · ambient 17.716 · absent 4.084.157.
+`pressure_state`: measured 851 · ambient 17.667 · absent 4.084.154.
 
-**Rótulos**: superconductor **17.826** (eram 14.183) · confirmed_non_sc 2.865 ·
-unidentified 4.081.959. `tc_stats`: 21.686 com Tc, média 26,8 K, máx 294 K.
+**Rótulos**: superconductor **17.868** · confirmed_non_sc 2.855 ·
+unidentified 4.081.949. `tc_stats`: 17.868 com Tc (>0), média 32,8 K,
+máx 298 K. **`Tc_K = 0` anulado em 2026-12-24** (eram 3.848 linhas com zero,
+que inflavam a contagem para 21.716 e puxavam a média para 26,9 K); a censura
+`Tc_censoring_L` ficou intacta em 3.445 linhas (mediana 1,5 K).
 
-**Tc alta**: Tc>100 K = **678** · Tc>150 K = **23** · Tc>200 K = **16** ·
-Tc>100 com CIF = **47**.
+**Tc alta**: Tc>100 K = **692** · Tc>150 K = **32** · Tc>200 K = **20** ·
+Tc>100 com CIF = **54**.
 
-**Famílias**: other 2.018.417 · heavy_fermion 1.205.997 · organic 315.184 ·
-oxide 293.897 · **hydride 169.816** (nova) · cuprate 50.555 · carbon 28.078 ·
-ferrite 11.068 · chevrel 9.638. Hidretos: 153 com Tc, 169.236 com CIF, 5.024
-com λ.
+**Famílias**: other 2.018.426 · heavy_fermion 1.205.998 · organic 315.184 ·
+oxide 293.897 · **hydride 169.823** (nova) · cuprate 50.555 · carbon 28.082 ·
+ferrite 11.069 · chevrel 9.638. Hidretos: 171 com Tc, 169.244 com CIF, 560
+com pressão medida.
 
-**Splits**: train 2.317.319 · test 1.495.664 · val 289.667.
-**Tier**: A 3.359.854 · B 726.315 · D 16.463 · C 18.
+**Splits**: train 2.317.338 · test 1.495.666 · val 289.668.
+**Tier**: A 3.359.855 · B 726.332 · D 16.448 · C 37.
+
+### 0.3.1 Delta-Supercon-distilled: o regime completo (2026-12-24)
+
+Dataset separado `Lumazini-Code/Delta-Supercon-distilled` com as linhas do
+canonical que têm **todas as 12 propriedades numéricas preenchidas**
+(`lambda`, `omega_log`, `DOS_EF`, `debye_T`, `phonon_freq`,
+`e_above_hull`, `band_gap`, `formation_energy`, `magmom`, `eps_static`,
+`bulk_modulus`, `shear_modulus`), mais `structure_cif` e `spacegroup`
+não vazios.
+
+**1.088 linhas** (train 790 · val 101 · test 197), 1.088 fórmulas únicas,
+1.088 com CIF, 35 colunas. Todas de `mp_dump`. Família: other 859 ·
+heavy_fermion 104 · carbon 68 · hydride 34 · oxide 21 · organic 2.
+`label_state`: unidentified 802 · superconductor 161 · confirmed_non_sc 125.
+Tc mediana dos 161: 2,74 K.
+
+**Por que destilar.** O `docs/PROJECT.md` §2.1 manda reportar a métrica em
+**dois regimes** — o esparso (todos os dados) e o **completo** ("avaliar
+também no subconjunto com **todas** as propriedades presentes") — porque o
+padrão de ausência é MNAR e o token "ausente" pode virar atalho em vez de
+física. Medido: `lambda` está presente em 8,9% dos `confirmed_non_sc` contra
+0,55% dos `unidentified` (16×) e por família vai de 2,96% (hidreto) a 0,02%
+(cuprato, orgânico). O regime completo é a única avaliação que não passa por
+esse atalho. Com 0,56% de `lambda` no canonical, esse subconjunto tem 1.088
+linhas — pequeno, mas é o que existe; e serve para dimensionar o corte caso o
+dataset de treino real fique pequeno.
+
+**Como foi feito** (`scripts/jobs/distill_complete.py`, Job
+`6b2d9dc5b24e6835cb65b208`, 84 s). O canonical tem 25,9 GB de parquet (106 GB
+de `structure_cif` descomprimido); varrer tudo para achar 1.088 linhas seria
+caro. O filtro roda **row group a row group**: lê primeiro as colunas leves,
+decide se há candidato, e só então lê o row group completo com o CIF (78% dos
+bytes). Grava `data/{train,val,test}.parquet` com `row_group_size` limitado
+por bytes de CIF (150 MB, o viewer do Hub recusa row group acima de 300 MB) e
+card com `configs/data_files` + `dataset_info.features`.
 
 ### 0.4 Não processados
 
@@ -106,7 +151,11 @@ com λ.
   grade 32³). Dados no scidb.cn. Pesado e de nicho.
 - **Bases de triagem de hidretos** (computacionais): Jiang 29.754 estruturas,
   Cerqueira 150.000 compostos, Sanna 1M+ — se publicarem λ e ω_log, seriam o
-  maior salto possível na torre 2.
+  maior salto possível na torre 2. **Checado em 2026-12-24: só o Cerqueira
+  publica dados** — e não o dataset de 150 mil, só as duas tabelas do LaTeX
+  do arXiv (59 hidretos com Tc, ω_log, ω², λ e E_hull). Ingerido como
+  `cerqueira_hydride`. Jiang está no SI do APS (403, sem link aberto); Sanna
+  tem 4 compostos; Hutcheon tem 15 linhas de tabela.
 
 **Rótulos e Tc (§3):**
 
@@ -116,7 +165,8 @@ com λ.
   pressão, não fórmula nova.
 - **HTSC-2025** (github `xqh19970407/HTSC-2025`) — 140 materiais com CIF + tc.
   138 fórmulas, 121 no canonical, **17 novas** (hidretos ternários Ca3H8W,
-  Sr3H8Ru, LiCa3H8 e B-C-N como Al(BN)5). Tc 0–160 K, média 27,3.
+  Sr3H8Ru, LiCa3H8 e B-C-N como Al(BN)5). Tc 0–160 K, média 27,3 — **previsto
+  por DFT/BCS, não medido**: entra só a estrutura, `Tc_K` fica vazio.
 - **AutoSuperCon** (arXiv 2611.15627) — 20.354 entradas / 6.793 supercondutores
   com **8 parâmetros experimentais** (Hc2, gap, densidade de superfluido),
   extraídos por LLM de 47 mil preprints, validados contra o NIMS SuperCon
@@ -136,7 +186,8 @@ com λ.
 
 1. **SCDB** — pressão (1.501 pontos), barato: API aberta, 130 páginas, ~3 min.
 2. **HTSC-2025** — 17 fórmulas novas, trivial (JSON + CIF no GitHub).
-3. **Bases de hidretos** (Jiang, Cerqueira, Sanna) — checar se publicam λ.
+3. **Bases de hidretos** — checado: só o Cerqueira publica (59 hidretos, já
+   ingeridos). Jiang precisa do SI do APS; Sanna e Hutcheon não têm base.
 4. **AutoSuperCon** — pedir os dados aos autores (Hc2 e gap em escala).
 5. **Completar o que está parcial e já tem pipeline**: OQMD (452 mil de 1,3 M),
    Alexandria (2,6 M de 5,8 M), MP dump (108 mil).
@@ -229,8 +280,8 @@ O que mais existe, medido:
 | ✅ **3DSC (Sommer et al. 2023)** | 3DSC_MP 11.546 linhas; 3DSC_ICSD 86.490 | já no canonical |
 | ✅ **UCI (Hamidieh 2018)** | 21.263 linhas, 15.542 materiais, 15.295 fórmulas reduzidas. Overlap com `supercon_mdr`: 12.186; **novas: 3.109** | ingerido — composição pura (sem CIF) → `has_cif=False` |
 | ✅ **SCQuest** | 42.337 fórmulas ingeridas (537 com Tc experimental) | ingerido — λ, ω_log, pressão, Tc |
-| ⬜ **SCDB** (isspfml.cn) | 3.239 materiais, 100% experimentais, 100% DOI. `tc_under_pressure` 919 (1.501 pontos, 0–500 GPa), `synthesis_pressure` 609. Famílias novas: nickelate 136, ruthenate 32, layered dichalcogenide 156, bismuth chalcogenide 36. Overlap: 1.020 fórmulas, 1.015 no canonical, 5 novas | **vale** — o valor é a pressão |
-| ⬜ **HTSC-2025** | 140 materiais com CIF + tc; 138 fórmulas, 121 no canonical, **17 novas**; Tc 0–160 K, média 27,3 | **vale** — trivial, 17 fórmulas novas |
+| ✅ **SCDB** (isspfml.cn) | 3.239 materiais (3.046 experimentais, 193 calculados), 100% DOI. `tc_under_pressure` 919 (1.501 pontos, 0–500 GPa), `synthesis_pressure` 609. Famílias novas: nickelate 136, ruthenate 32, layered dichalcogenide 156, bismuth chalcogenide 36. Overlap: 1.020 fórmulas, 1.015 no canonical, 5 novas | ingerido — 842 fórmulas experimentais (1 linha por fórmula, maior Tc), 283 com pressão; sem CIF |
+| ✅ **HTSC-2025** | 140 materiais com CIF + tc; 138 fórmulas, 121 no canonical, **17 novas**; Tc 0–160 K, média 27,3 | ingerido — 140 estruturas (CIF + spacegroup), `Tc_K` vazio: o tc da fonte é previsto por DFT, não medido |
 | ⬜ **AutoSuperCon** | 20.354 entradas / 6.793 supercondutores, 8 parâmetros experimentais (Hc2, gap, densidade de superfluido), R²=0,96 vs NIMS | **vale** — sem link público de dados |
 | ⬜ **Hutcheon et al.** | 222 hidretos de alta pressão | vale — pequeno |
 | ⬜ **Zhang et al. (5.713)** | SuperCon + ICSD | **pular** — redundante com `3dsc_icsd` e herda a licença comercial do ICSD |
@@ -244,7 +295,8 @@ O que mais existe, medido:
 
 1. **SCDB** — pressão (1.501 pontos), barato.
 2. **HTSC-2025** — 17 fórmulas novas, trivial.
-3. **Bases de hidretos** (Jiang, Cerqueira, Sanna) — checar se publicam λ.
+3. **Bases de hidretos** — checado: só o Cerqueira publica (59 hidretos, já
+   ingeridos). Jiang precisa do SI do APS; Sanna e Hutcheon não têm base.
 4. **AutoSuperCon** — pedir os dados aos autores.
 5. **UCI** — ✅ feito.
 6. **λ** — os dois conjuntos pequenos (165 + 123) como validação; decidir se a
@@ -281,10 +333,10 @@ PMC13261481), a tabela de bases usadas nos treinos:
 | Zhang et al. (SuperCon+ICSD) | 5.713 | ❌ descartado (redundante com 3dsc_icsd) |
 | Liu et al. | 2.500 | ❌ |
 | JARVIS-DFT | 55.723 | ✅ 93.902 linhas |
-| Hutcheon (hidretos) | 222 | ❌ |
-| Jiang (hidretos) | 29.754 | ❌ |
-| Cerqueira (hidretos) | 150.000 | ❌ |
-| Sanna (hidretos) | 1M+ | ❌ |
+| Hutcheon (hidretos) | 222 | ❌ — só 15 linhas de tabela no artigo; repo 503 |
+| Jiang (hidretos) | 29.754 | ❌ — SI do APS é **paywall** (Subscription Required), não bloqueio de IP |
+| Cerqueira (hidretos) | 150.000 | ⚠️ 59 ingeridos (`cerqueira_hydride`) — só as tabelas do arXiv |
+| Sanna (hidretos) | 1M+ | ❌ — 4 compostos no artigo |
 | Wines et al. | 1.079 | ❌ |
 
 **Veredito: o banco está pronto para treinar.** Em volume rotulado somos
@@ -562,7 +614,7 @@ Kaggle (treino GNN / two-tower)
 - Russell & Norvig, *AIMA* — 13.5, 19.4, 21.5 (livro do catálogo)
 - Estado de ingestão (§0) — `audit.json` do repo
   https://huggingface.co/datasets/Lumazini-Code/delta-supercon (gerado em
-  2026-12-24T16:57:27Z, merge `6b2d4347`) para o canonical; listagem de
+  2026-12-24T22:15:06Z, merge `6b2d8feb`) para o canonical; listagem de
   `parts/*/*.parquet` do mesmo repo para o estado de digest. Contagens de
   partes e bytes medidas em 2026-12-24 via
   `HfApi.dataset_info(files_metadata=True)`.
@@ -594,3 +646,19 @@ Kaggle (treino GNN / two-tower)
   (não no Hub — o repo `facebook/OMAT24` só tem README e `references/`);
   split de 1M em `251210/omat24_1M_251210.tar.gz`, 2,27 GB, 1.009.850 linhas
   em 11 subdatasets, conforme o README do repo.
+- SCDB (Superconductor Database) — http://isspfml.cn/ ; API
+  `/api/v1/materials?page=N&per_page=100` (3.239 materiais, 3.046
+  experimentais; `tc_under_pressure` em 919 = 1.501 pontos, 0–500 GPa; sem
+  CIF). Job `6b2d64bf1ba84414f28f9ce1`.
+- Cerqueira, Sanna, Marques — arXiv 2403.13496 (“Searching Materials Space
+  for Hydride Superconductors at Ambient Pressure”), tabelas `tab:propa` e
+  `tab:propb` do fonte LaTeX do arXiv (59 hidretos com Tc, ω_log, ω², λ e
+  E_hull; o dataset de 150 mil compostos não é publicado). Job
+  `6b2d7520b24e6835cb652c7f`.
+- Jiang, Luo, Iitaka et al. — Phys. Rev. B 111, 054505 (2025); arXiv 2410.20114
+  (29.754 estruturas ternárias; o Supplemental Material do APS é paywall e não
+  é ingerível).
+- Delta-Supercon (canonical) — https://huggingface.co/datasets/Lumazini-Code/delta-supercon
+- Delta-Supercon-distilled (regime completo) — https://huggingface.co/datasets/Lumazini-Code/Delta-Supercon-distilled
+  (Job `6b2d9dc5b24e6835cb65b208`, 1.088 linhas com as 12 propriedades
+  numéricas preenchidas; gerado por `scripts/jobs/distill_complete.py`).

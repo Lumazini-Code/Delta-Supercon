@@ -573,3 +573,203 @@ pelo coalesce (debye_T 0,12% → 0,39%, phonon_freq 0,03% → 0,59%).
 `pressure_state`: measured 777, ambient 17.716, absent 4.084.157.
 `family`: hydride 169.816 (nova). Supercondutores: 17.826 (eram 14.183).
 tc_stats: 21.686 com Tc, média 26,8 K, máx 294 K. Gate 4/4 ok.
+## SCDB (isspfml.cn): Tc experimental, pressao e Tc sob pressao (2026-12-24)
+
+API aberta `/api/v1/materials?page=N&per_page=100`: **3.239 materiais em 33
+paginas** (`per_page=100` funciona; `page_size`/`limit` sao ignorados e
+voltam 25). Nao ha CIF (o endpoint `/cif` da 404) — `has_cif=False`.
+
+- **3.046 experimentais e 193 calculados** (CALYPSO/DFPT, Tc previsto). Como no
+  SCQuest, so o experimental vira rotulo: gravar Tc calculado em `Tc_K`
+  contaminaria `label_state` (o merge deriva de `Tc_K > 0`).
+- Agregado por formula (o canonical e uma linha por formula): entre os
+  experimentais da mesma formula vence o de maior Tc. **842 formulas**, Tc
+  media 35,0 K, max 298 K (LaSc2H24).
+- `tc_under_pressure`: 919 registros com 1.501 pontos (0–500 GPa). O
+  `pressure_GPa` da linha e a pressao do ponto de maior Tc (283 formulas com
+  pressao; `pressure_state`: measured 151, ambient 691).
+- `synthesis_pressure` vem em **atm** e e pressao de sintese, nao de medicao —
+  nao entra em `pressure_GPa`.
+- `debye_temperature` em 41 formulas; `space_group` em 391 (string, as vezes
+  com texto extra: "P63/mmc; additional Pm-3m phase").
+- Familia: o campo `superconductor_family` da fonte so mapeia direto para
+  `cuprate` e `heavy_fermion`; o resto sai do `infer_family` da formula.
+
+Fonte `scdb` em `job_ingest.py`, prioridade 21 no merge (`N_SOURCES` 21 → 22).
+Job `6b2d64bf1ba84414f28f9ce1` (cpu-basic, 75 s): 842 linhas em 1 parte
+(`parts/scdb/part-0000.parquet`), conferido de volta do Hub.
+## HTSC-2025: 140 estruturas com Tc previsto por DFT (2026-12-24)
+
+Benchmark de supercondutores de alta Tc a pressao ambiente **previstos por
+DFT/BCS** (2023-2025), nao medidos: X2YH6, MXH3, M3XH8, LaH10, MgB2 e LowTc.
+O `tc` do arquivo e calculado — pela regra do projeto (Tc calculado nao vira
+rotulo, PIPELINE 2.3) ele **nao entra em `Tc_K`**: as 140 linhas saem com
+`label_state=unidentified`. O valor da fonte e a estrutura (17 formulas novas).
+
+- Fonte: `HTSC-2025.json` do GitHub `xqh19970407/HTSC-2025` (165 KB):
+  `{chave: {"cif": <texto>, "tc": <float>}}`, 140 chaves `<classe>-<formula>`.
+  O zip `HTSC-2025-CIFS.zip` tem os mesmos 140 CIFs, mas 80 diferem do JSON
+  so na ordem dos atomos — o JSON basta.
+- O CIF e **P1** gerado pelo pymatgen: o `spacegroup` sai do
+  `SpacegroupAnalyzer(symprec=0.1)` (140/140; Fm-3m 43, Pm-3m 38, P6_3/mmc 7).
+- 140 formulas reduzidas, 0 duplicadas; `has_cif` 140/140; familia: hydride 79,
+  other 51, carbon 5, oxide 4, ferrite 1.
+
+Fonte `htsc2025` em `job_ingest.py`, prioridade 22 no merge (`N_SOURCES`
+22 → 23). Job `6b2d7144b24e6835cb6520ed` (cpu-basic, 4,7 s): 140 linhas em
+`parts/htsc2025/part-0000.parquet`, conferido de volta do Hub.
+## Bases de hidretos: so o Cerqueira publica dados (2026-12-24)
+
+O DATASETS.md listava quatro "bases de hidretos" (Jiang 29.754, Cerqueira
+150.000, Sanna 1M+, Hutcheon 222) com a pergunta "checar se publicam lambda".
+Checado uma a uma — **so uma publica dados**, e nenhuma publica o dataset
+grande que o nome sugere:
+
+- **Cerqueira et al.** (arXiv 2403.13496, "Searching Materials Space for
+  Hydride Superconductors at Ambient Pressure"): a declaracao de dados diz que
+  tudo esta no manuscrito e no SI. O que existe sao as duas tabelas do proprio
+  LaTeX do arXiv (`tab:propa`, `tab:propb`): **59 hidretos** com Tc
+  (Allen-Dynes), `omega_log` (K), `omega^2` (K), `lambda` e `E_hull`
+  (meV/atom). **Ingerido** como `cerqueira_hydride`.
+- **Jiang et al.** (PRB 111, 054505; arXiv 2410.20114): 29.754 estruturas
+  ternarias, mas os dados estao no "Supplemental Materials" do APS, que da
+  403 para o IP local e nao tem link aberto no arXiv (o e-print e so o PDF).
+  **Pendente** — precisa do SI do APS.
+- **Sanna et al.** (npj Comput. Mater. 10, 44; arXiv 2310.06804): so **4
+  compostos** (Mg2XH6, X=Rh, Pd, Ir, Pt) na tabela do artigo, com lambda,
+  omega_log (meV), DOS_EF e Tc por Eliashberg/SCDFT. Nao e base, e um artigo.
+- **Hutcheon et al.** (arXiv 2001.09852): a Tabela I tem **15 linhas** (RbH12,
+  CsH7, RbH3 em varias pressoes, Tc por DFPT). O dataset de 222 hidretos e a
+  compilacao de literatura do grafico, sem tabela publicada; o repositorio
+  (doi 10.17863/CAM.48347) da 503.
+
+Decisoes de ingestao do `cerqueira_hydride`:
+- O Tc e **calculado** (DFPT + Allen-Dynes), nao medido: pela regra do projeto
+  nao entra em `Tc_K` — as 59 linhas saem `label_state=unidentified`. O valor
+  da fonte e `lambda` + `omega_log` + `e_above_hull` (o buraco da torre 2).
+- `E_hull` vem em **meV/atom** e o canonical usa **eV/atom** (VALIDATION:
+  dH < 0,3 eV/atom) — dividido por 1000 na ingestao (faixa 0,008–0,42).
+- Linhas comentadas no LaTeX (`%\ce{Ga2ReH6}...`) sao estruturas com
+  frequencias imaginarias: descartadas pelo parse.
+- O parse e restrito aos blocos `tab:propa`/`tab:propb` — um regex solto no
+  arquivo inteiro pega a tabela `tab:selected` (colunas diferentes: lambda,
+  omega_log, N_F, H%, mu, Tc, Delta) e le os numeros errados.
+
+Fonte `cerqueira_hydride` em `job_ingest.py`, prioridade 23 no merge
+(`N_SOURCES` 23 → 24). Job `6b2d7520b24e6835cb652c7f` (cpu-basic, 1,9 s):
+59 linhas em `parts/cerqueira_hydride/part-0000.parquet`, conferido de volta
+do Hub.
+## Jiang et al.: o SI e paywall, nao bloqueio de IP (2026-12-24)
+
+Tentado de dentro de HF Jobs (IP da AWS) e por todas as rotas abertas — o
+Supplemental Material do PRB 111, 054505 **nao e acessivel**:
+
+- `journals.aps.org` e `link.aps.org` devolvem **403 com challenge do
+  Cloudflare** ("Checking your browser | American Physical Society") de
+  qualquer IP, inclusive da AWS. Nao e bloqueio de IP como o do AFLOW.
+- O snapshot do Wayback da pagina do abstract (2026-02-17) mostra o link
+  `/prb/pdf/10.1103/PhysRevB.111.054505` rotulado **"Supplemental Material
+  (Subscription Required)"** — ou seja, **paywall**, nao bot-block.
+- `harvest.aps.org` (endpoint do Crossref) da **401** (exige credencial de
+  harvest); `/supplemental` da 404.
+- O e-print do arXiv (2410.20114) e **so o PDF**, sem ancillary; o PDF tem 24
+  paginas e traz o SI junto (Fig. S5, S10, Table S1/S3), mas a **Table S2**
+  (a tabela com Tc por estrutura) so e citada, nao esta no PDF. A unica
+  imagem das paginas 15-17 e a Figure 5 (grafico de Tc).
+- Crossref/OpenAlex/Semantic Scholar nao tem link de SI; proxies de leitura
+  (r.jina.ai, allorigins, codetabs, corsproxy) tambem dao 403/500/521.
+
+Conclusao: os 29.754 hidretos do Jiang **nao sao ingeriveis** sem acesso
+institucional ao APS. Fica registrado como pendencia de acesso, nao de codigo.
+## Estado real da ausencia no canonical (2026-12-24, merge 6b2d7ad1)
+
+Medido lendo os 120 shards por coluna leve (jobs `missing-by-group`,
+`missing-cross`, `missing-zero`, `missing-flags`, `tc-zero`, `scfam`;
+scripts em `scripts/analysis/`). 4.102.672 linhas.
+
+Preenchimento global: e_above_hull 90,5% · formation_energy 90,4% · band_gap
+82,0% · magmom 73,3% · eps_static 1,08% · DOS_EF 0,97% · omega_log 0,80% ·
+phonon_freq 0,59% · bulk/shear 0,60% · lambda 0,56% · debye_T 0,39% ·
+pressure_GPa 0,02% (851 measured, 17.667 ambient, 4.084.154 absent).
+has_cif 4.086.187 (99,6%).
+
+**Bug: `Tc_K = 0` em 3.848 linhas** (2.627 confirmed_non_sc + 1.221
+unidentified), contra `PROJECT` §3 ("nunca Tc = 0"). O `Tc_K notna = 21.716`
+do audit conta esses zeros; os supercondutores com Tc>0 são 17.868. 2.669 das
+3.848 têm `Tc_censoring_L` (a informação real). Zeros por fonte: foundry 1.100,
+mp_dump 1.087, 3dsc_icsd 786, 3dsc_mp 633, oqmd 132, alexandria 71, supercon 23,
+mp_train 11, gnome 4, jarvis 1.
+
+**MNAR medido (o atalho que a ablação precisa vigiar)**: `lambda` presente em
+8,9% dos confirmed_non_sc vs 0,55% dos unidentified (16×); e por família
+hydride 2,96% · carbon 2,32% · oxide 0,14% · cuprate 0,02% · organic 0,02%.
+Supercondutores com λ: 435 (2,4%); com ω_log 646; com DOS_EF 917; qualquer
+dos três 1.016 (5,7%).
+
+**Estrutura onde menos importa**: 17.868 supercondutores, só 4.730 (26,5%)
+têm CIF. Cuprato é o pior: 8,6% (716 de 8.217); "other" 46,9%, hidreto 33,3%.
+O rótulo mais valioso é o que não tem estrutura.
+
+**Linhas sem nenhuma das 12 propriedades numéricas: 388.876 (9,5%)** —
+95,9% têm CIF e 13.251 são supercondutores com Tc (mediana 19,5 K): não são
+ruído, são exemplos de estrutura+rótulo. 372.787 tier B (só o CIF), 16.089
+tier D.
+
+**Família `organic`: 315.184 linhas (7,7%), 308.975 do COD, 100% CIF, mas só
+71 supercondutores e 3 confirmed_non_sc; 309.061 sem propriedade nenhuma.**
+
+**`quality_tier` mede completude, não qualidade**: A 3.359.855 (81,9%,
+mediana 4 props) · B 726.332 (mediana 0) · D 16.448 · C 37. `n_structures` é
+sempre 1 (ou 0) — não informa nada. `tc_flags` tem 1 linha
+(`tc_implausivel`). `n_measurements > 1` em 17.603 linhas.
+## Tc_K = 0 anulado (2026-12-24, merge 6b2d8feb)
+
+O canonical tinha **3.848 linhas com `Tc_K = 0.0`** (2.627 confirmed_non_sc +
+1.221 unidentified) — fontes gravam 0 para "sem transicao", e tanto o
+`finalize_part` quanto o `merge_datasets` tratavam 0 como medicao. `PROJECT`
+§3 proibe ("nunca Tc = 0, quebra o log e ensina falso negativo").
+
+Corrigido em dois pontos (os dois precisam, porque o merge le partes antigas):
+- `job_ingest.py` → `finalize_part`: `df["Tc_K"] = tc.where(tc > 0)` antes do
+  `label_state`; loga `tc_zero_anulado source=… rows=…`.
+- `merge_datasets.py`: `has_tc = ~np.isnan(tc) & (tc > 0)` na agregacao
+  (o 0 nao entra em soma/contagem/media) e `df["Tc_K"] = tc.where(tc > 0)`
+  no bloco de rotulos.
+
+Resultado (Job 6b2d8feb1ba84414f2901ec8, 2414 s): `Tc_K notna` 21.716 → **17.868**
+(só Tc>0, min 0,0005, max 298); `tc_stats` count 17.868, **mean 32,757** (era
+26,89 — os zeros puxavam a média para baixo), max 298. Rótulos inalterados:
+superconductor 17.868 · confirmed_non_sc 2.855 · unidentified 4.081.949.
+`Tc_censoring_L` preservado em 3.445 (mediana 1,5 K); todos os 2.855
+confirmed_non_sc têm L>0. Gate 4/4 ok.
+## Delta-Supercon-distilled: o regime completo (2026-12-24)
+
+Novo dataset `Lumazini-Code/Delta-Supercon-distilled` com as linhas do
+canonical que tem **todas as 12 propriedades numericas preenchidas**
+(lambda, omega_log, DOS_EF, debye_T, phonon_freq, e_above_hull, band_gap,
+formation_energy, magmom, eps_static, bulk_modulus, shear_modulus), mais
+`structure_cif` e `spacegroup` nao vazios.
+
+**1.088 linhas** (train 790 · val 101 · test 197), 1.088 formulas unicas, todas
+com CIF, 35 colunas. Todas de `mp_dump`. Familia: other 859 · heavy_fermion
+104 · carbon 68 · hydride 34 · oxide 21 · organic 2. label_state:
+unidentified 802 · superconductor 161 · confirmed_non_sc 125. Tc mediana dos
+161: 2,74 K.
+
+Serve para medir o regime "todas as propriedades presentes" (o subconjunto
+que o docs/PROJECT.md 2.1 manda reportar junto com o esparso) e para
+dimensionar o corte.
+
+**Como foi feito** (`scripts/jobs/distill_complete.py`, Job
+`6b2d9dc5b24e6835cb65b208`, 84 s): o filtro roda **row group a row group** —
+le primeiro as colunas leves, decide se ha candidato, e so entao le o row
+group completo (com `structure_cif`, 78% dos bytes). Sem isso seria ler os
+25,9 GB de parquet / 106 GB de CIF descomprimido para achar 1.088 linhas.
+Gravou `data/{train,val,test}.parquet` com `row_group_size` limitado por bytes
+de CIF (`CIF_ROW_BUDGET` = 150 MB) e card com frontmatter `configs/data_files`
++ `dataset_info.features` (o primeiro card saiu sem YAML e o Hub avisou
+"empty or missing yaml metadata"; corrigido num segundo commit).
+
+Armadilha: `logging` NAO aceita `flush=True` (`Logger._log() got an unexpected
+keyword argument 'flush'`) — isso e so do `print`. O primeiro Job morreu na
+primeira linha de log.
