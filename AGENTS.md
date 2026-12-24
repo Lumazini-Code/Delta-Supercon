@@ -470,3 +470,28 @@ Contexto dos hidretos: o SuperCon MDR **exclui hidretos de alta pressão** por
 desenho (0,05% de pressão preenchida na fonte bruta: 16 de 33.458 linhas). No
 canonical há 930 supercondutores com H, mas Tc>150 são só 2 linhas e Tc>100
 são 263 (36 com CIF).
+
+## SCQuest (MaterialsAtlas): lambda, wlog_K, pressure_GPa e Tc ate 473 K (2026-12-24)
+
+Achado ao procurar dados de pressão e alta Tc. **API pública aberta**, sem
+login: `https://materialsatlas.org/scquest/api/structures` (lista, 100 por
+página, 525 páginas) e `/api/structures/<id>` (detalhe, com os registros).
+`/api/stats`: 52.459 grupos de material, 58.357 resultados de Tc, 66.128
+registros de fonte, Tc 0–473 K, **pressão 0–600 GPa**.
+
+Campos do registro (medido em 371 registros de 200 grupos): `Tc_K` 89%,
+`pressure_GPa` 89%, **`lambda_value` 46,6%**, **`wlog_K` 44,7%**,
+`mu_star` 28%, `h_fraction` 54%, `spacegroup_number` 70%,
+`geometry_cif` 46%, `ref_dois` 96%. No subconjunto Tc>=150 (319 grupos, 574
+registros): λ 46,7%, ω_log 45,5%, pressão 90,9%.
+
+É o único banco aberto encontrado com **λ e ω_log em escala** (o buraco que o
+plano dizia não existir): 46% de ~58 mil resultados de Tc. Coleções de
+hidretos: `Wines2024_ALIGNN_hydrides` (108), `Belli_ternary_2025` (39),
+`LaSc2H24_survey` (25), `Superhydra_prototypes` (5), `highTc_2021_2026` (5).
+
+**Limites**: o CIF (`/scquest/cifs/<id>.cif`) e o `api/export.csv` exigem
+login (401) — a estrutura não vem aberta, só os escalares. `Tc_kind` é
+`calc` em 402 de 550 registros (73%), `exp` em 61 (11%) e vazio em 87;
+`mechanism` é `unknown` em 547 de 550. Rate: 200 detalhes em 13,8 s com 8
+threads (14,4 req/s) → 52.459 grupos ≈ 1 h.
