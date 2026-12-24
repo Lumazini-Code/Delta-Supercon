@@ -440,3 +440,33 @@ simultâneos). O tar é lido em **streaming** (`tarfile mode "r|"`) e só o
 
 Fonte `mp_phonon` em `job_ingest.py`, prioridade 18 no merge
 (`N_SOURCES` 18 → 19).
+
+## Merge: pressure_GPa, familia hydride e proveniencia do Tc (2026-12-24)
+
+Três correções no `merge_datasets.py` (commit `776e742` + `50f4ee9`):
+
+- **`pressure_GPa` era 100% NaN** (0 de 4.098.095 linhas), embora as partes do
+  SuperCon tragam 22 linhas `measured`. Causa: a coluna não estava em
+  `DECISION_COLUMNS` nem em `NUMERIC_PROPS`, e o `to_frame` escrevia
+  `np.nan`/`"absent"` fixo. Agora é lida na passada 1, coalescida pelo maior
+  valor (com prioridade da fonte) e o `pressure_state` sai de
+  `pressure_GPa > 0` — mesma regra do ingest: `measured` / `ambient`
+  (supercondutor sem pressão medida) / `absent`. O `to_frame` não tem
+  `label_state` ainda (o consolidate o cria depois do filtro de Tc
+  implausível), então usa `cnt > 0` e o consolidate recalcula no fim.
+- **Família `hydride`** em `infer_family` (H sem C e sem O): sem ela LuH,
+  LaH10 e H3S caem em `other` e o split por família não consegue escondê-los.
+  H2O fica em `oxide`. Medido: **211.963 fórmulas** no grupo (5,2% do
+  canonical), das quais só **108 são supercondutoras**. A regra entrou também
+  em `ingest.py` e `job_ingest.py`.
+- **`prop_sources` agora registra `Tc_K:<prio>` e `pressure_GPa:<prio>`**:
+  o campo `source` é a fonte de maior prioridade que contribuiu *qualquer*
+  coisa, não quem deu o rótulo.
+
+Também apagada a `parts/supercon/part-000.parquet` duplicada (contida em
+`part-0000`/`part-0001`; o merge lia o SuperCon duas vezes).
+
+Contexto dos hidretos: o SuperCon MDR **exclui hidretos de alta pressão** por
+desenho (0,05% de pressão preenchida na fonte bruta: 16 de 33.458 linhas). No
+canonical há 930 supercondutores com H, mas Tc>150 são só 2 linhas e Tc>100
+são 263 (36 com CIF).
