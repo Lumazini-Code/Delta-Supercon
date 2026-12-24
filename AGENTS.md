@@ -415,3 +415,28 @@ tinha `has_cif`, então o `finalize_part` (que devolve `df[CANONICAL_COLUMNS]`)
 descartava a coluna — e o merge lia `structure_cif` inteiro na passada 1, o
 que o próprio código diz para evitar. As partes de `jarvis_edos` e
 `phonondb` saíram sem a coluna e foram regeradas.
+
+## MP Phonon Database v1.1 (Zenodo 20196565): debye_T e phonon_freq
+
+**88 arquivos** (79,18 GB): 87 tars por faixa de mp-id + `manifest.tsv`
+(`tarball, range_start, range_end, mp_id_count, size_bytes, sha256`), 26.413
+materiais. Zenodo bloqueia o IP local (403) — só via HF Job.
+
+Cada tar traz `data_share_V3/mp-<id>/06_harmonic_phonons/` com
+`summary.json.gz` (os escalares), `thermal_properties.yaml.gz`,
+`total_dos.dat.gz`, `FORCE_CONSTANTS.gz`, `POSCAR.gz`, PDFs.
+
+Escalares do `summary.json.gz`: `max_frequency` (THz), `debye_temperature`
+(K, **só quando não há modo imaginário** — 11/43 na amostra),
+`e_above_hull`, `symmetry.number`, `has_imaginary_modes`,
+`predicted_phonon_stable`. `max_frequency` vem em THz (estáveis: 4,5–14 THz)
+→ `phonon_freq` em cm⁻¹ (×33,35641).
+
+**Taxa medida** (HF Job, cpu-basic): 1 conexão 2,5 MB/s; 4 → 3,2 MB/s;
+8 → 5,1–5,6 MB/s. 79 GB a 5 MB/s ≈ **4,3 h** (cabe no timeout de 8 h).
+Range request funciona (206) mas **429 sob rajada** (8 conexões + range
+simultâneos). O tar é lido em **streaming** (`tarfile mode "r|"`) e só o
+`summary.json.gz` é extraído — os 79 GB nunca tocam o disco.
+
+Fonte `mp_phonon` em `job_ingest.py`, prioridade 18 no merge
+(`N_SOURCES` 18 → 19).

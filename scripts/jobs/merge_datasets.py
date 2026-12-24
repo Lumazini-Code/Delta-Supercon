@@ -113,9 +113,12 @@ SOURCE_PRIORITY = {
     # phonondb.org: fonons de primeira ordem (debye_T, phonon_freq) de 4.000
     # materiais do OQMD/MP/Alexandria.
     "phonondb": 17,
+    # MP Phonon Database v1.1 (Zenodo 20196565): fonons do MP, 26.413
+    # materiais. Mesma base do mp_dump/mp_train, propriedade de fonon.
+    "mp_phonon": 18,
 }
 DEFAULT_PRIORITY = 99
-N_SOURCES = 18          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
+N_SOURCES = 19          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
 
 # Colunas lidas na passada 1: as propriedades + o que decide Tc e a fonte.
 DECISION_COLUMNS = ["formula_reduced", "source", "has_cif", "Tc_K",

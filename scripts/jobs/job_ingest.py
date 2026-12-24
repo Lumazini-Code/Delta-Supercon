@@ -534,6 +534,107 @@ def src_phonondb(cache):
     return finalize_part(out, "phonondb", "phonondb-2026-11-13", sha)
 
 
+# --------------------------------------------------------------------------
+# MP Phonon Database v1.1 (Zenodo 20196565): debye_T e phonon_freq
+# --------------------------------------------------------------------------
+# 88 tars (79 GB) por faixa de mp-id, 26.413 materiais. Cada tar traz
+# data_share_V3/mp-<id>/06_harmonic_phonons/summary.json.gz com os escalares:
+# max_frequency (THz), debye_temperature (K, so quando nao ha modo imaginario),
+# e_above_hull, symmetry.number, has_imaginary_modes, predicted_phonon_stable.
+#
+# O tar e lido em STREAMING (tarfile mode "r|") e so o summary.json.gz e
+# extraido: os 79 GB nunca tocam o disco. Medido no HF Job: 8 streams em
+# paralelo dao 5,1 MB/s (1 conexao: 2,5 MB/s; 4: 3,2 MB/s) -> ~4,3 h.
+# Range request funciona (206) mas o Zenodo devolve 429 sob rajada.
+MPPHONON_REC = "https://zenodo.org/api/records/20196565"
+MPPHONON_WORKERS = 8
+
+
+def src_mp_phonon(cache):
+    from concurrent.futures import ThreadPoolExecutor
+
+    rec = json.loads(_pdb_get(MPPHONON_REC, timeout=300))
+    files = rec.get("files", [])
+    man = next(f for f in files if f["key"] == "manifest.tsv")
+    raw = _pdb_get(man["links"]["self"], timeout=300).decode("utf-8", "replace")
+    tars = []
+    for line in raw.splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        key = parts[0]
+        f = next((x for x in files if x["key"] == key), None)
+        if f is None:
+            continue
+        tars.append({"key": key, "size": f["size"],
+                     "url": f["links"]["self"], "sha256": parts[5]})
+    log.info("mp_phonon tars=%d", len(tars))
+
+    def one(t):
+        """Le um tar em streaming e devolve os summary.json.gz dele."""
+        import gzip
+        import tarfile
+
+        out = []
+        for attempt in range(1, 4):
+            try:
+                req = urllib.request.Request(t["url"], headers=UA)
+                with urllib.request.urlopen(req, timeout=1800) as r:
+                    tf = tarfile.open(fileobj=r, mode="r|")
+                    for m in tf:
+                        if not m.name.endswith("summary.json.gz"):
+                            continue
+                        try:
+                            j = json.loads(gzip.decompress(
+                                tf.extractfile(m).read()))
+                        except Exception:
+                            continue
+                        out.append(j)
+                return out
+            except Exception as e:
+                log.warning("mp_phonon tar falhou %s tentativa=%d err=%s",
+                            t["key"], attempt, str(e)[:120])
+                if attempt == 3:
+                    return out
+                time.sleep(5 * attempt)
+        return out
+
+    rows = []
+    done = 0
+    with ThreadPoolExecutor(max_workers=MPPHONON_WORKERS) as ex:
+        for chunk in ex.map(one, tars):
+            done += 1
+            for j in chunk:
+                red = reduce_formula(j.get("formula_pretty"))
+                if not red:
+                    continue
+                mf = j.get("max_frequency")
+                sym = j.get("symmetry") or {}
+                rows.append({
+                    "formula_reduced": red,
+                    "spacegroup": str(sym.get("number") or ""),
+                    "structure_cif": "",
+                    "debye_T": j.get("debye_temperature"),
+                    "phonon_freq": (float(mf) * THZ_TO_CM1)
+                                   if isinstance(mf, (int, float)) else None,
+                    "e_above_hull": j.get("e_above_hull"),
+                })
+            if done % 8 == 0:
+                log.info("mp_phonon tars=%d/%d linhas=%d", done, len(tars),
+                         len(rows))
+    log.info("mp_phonon lidos=%d linhas=%d", done, len(rows))
+
+    df = pd.DataFrame(rows)
+    for c in NUMERIC_PROPS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    out = empty_frame(len(df))
+    for c in df.columns:
+        out[c] = df[c].values
+    sha = hashlib.sha256("".join(t["sha256"] for t in tars).encode()).hexdigest()
+    return finalize_part(out, "mp_phonon", "mp-phonon-v1.1", sha)
+
+
 def src_aflow(cache):
     from huggingface_hub import hf_hub_download
     p = hf_hub_download("foundry-ml/dataset_debyet_aflow",
@@ -688,6 +789,7 @@ SOURCES = {
     "jarvis": src_jarvis,
     "jarvis_edos": src_jarvis_edos,
     "phonondb": src_phonondb,
+    "mp_phonon": src_mp_phonon,
     "aflow": src_aflow,
     "foundry": src_foundry,
     "mp_toolkit": src_mp_toolkit,
