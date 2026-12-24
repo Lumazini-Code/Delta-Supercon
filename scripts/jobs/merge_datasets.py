@@ -107,9 +107,12 @@ SOURCE_PRIORITY = {
     # cod e experimental (CIF medido), nao DFT: entra depois das bases de DFT
     # para nao sobrescrever propriedade calculada, mas antes de nada.
     "cod": 14, "aflow_debye": 15,
+    # jarvis_edos e o DOS eletronico do JARVIS (coluna DOS_EF): mesma base do
+    # jarvis_dft, so que a propriedade vem de outro arquivo do figshare.
+    "jarvis_edos": 16,
 }
 DEFAULT_PRIORITY = 99
-N_SOURCES = 16          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
+N_SOURCES = 17          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
 
 # Colunas lidas na passada 1: as propriedades + o que decide Tc e a fonte.
 DECISION_COLUMNS = ["formula_reduced", "source", "has_cif", "Tc_K",

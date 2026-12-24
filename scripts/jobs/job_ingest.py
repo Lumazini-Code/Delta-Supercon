@@ -358,6 +358,70 @@ def src_jarvis(cache):
     return finalize_part(out, "jarvis_dft", "jdft_3d-9-24-2025", sha)
 
 
+# --------------------------------------------------------------------------
+# JARVIS edos_pdos: DOS eletronico no nivel de Fermi (a coluna DOS_EF)
+# --------------------------------------------------------------------------
+# O arquivo do figshare (14745327, 154 MB) e um zip com um JSON de 55.659
+# registros: jid, atoms, edos_up (300 pontos) e pdos_elast.
+#
+# A grade de energia NAO vem no arquivo. Medida contra o XML do JARVIS
+# (JVASP-90856, 5000 pontos): edos_up = interp(linspace(-5, 9.95, 300)) com
+# correlacao 1.0000. E_F cai no indice 100 (energia 0.0 eV).
+#
+# O edos_up e normalizado pelo NELECT (numero de eletrons): a soma do array
+# bate com 2 x integral do DOS spin-up ate E_F em 13 de 20 materiais (razao
+# 1.000-1.002); em 2 spin-polarizados a razao e 0.5 (o arquivo traz so o
+# spin-up) e em 5 a razao e 0.89-0.97 (versao diferente do XML). Por isso o
+# valor gravado e o DOS em E_F normalizado pelo NELECT, nao o valor cru.
+EDOS_URL = "https://ndownloader.figshare.com/files/29216859"
+EDOS_GRID = np.linspace(-5.0, 9.95, 300)
+EDOS_EF_IDX = 100          # indice de E_F (0.0 eV) na grade
+
+
+def src_jarvis_edos(cache):
+    p = download(EDOS_URL, cache / "edos_pdos.json.zip")
+    sha = sha_of(p)
+    import zipfile
+
+    with zipfile.ZipFile(p) as z:
+        name = next(n for n in z.namelist() if n.endswith(".json"))
+        data = json.loads(z.read(name))
+    log.info("jarvis edos registros=%d", len(data))
+
+    rows = []
+    for rec in data:
+        atoms = rec.get("atoms") or {}
+        els = atoms.get("elements") or []
+        if not els:
+            continue
+        # formula a partir dos elementos (o arquivo nao traz formula)
+        try:
+            from pymatgen.core import Composition
+            red = Composition("".join(els)).reduced_formula
+        except Exception:
+            continue
+        e = rec.get("edos_up") or []
+        dos_ef = None
+        if len(e) == len(EDOS_GRID):
+            v = float(e[EDOS_EF_IDX])
+            if np.isfinite(v) and v >= 0:
+                dos_ef = v
+        rows.append({
+            "formula_reduced": red,
+            "spacegroup": "",
+            "structure_cif": "",
+            "DOS_EF": dos_ef,
+        })
+    df = pd.DataFrame(rows)
+    for c in NUMERIC_PROPS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    out = empty_frame(len(df))
+    for c in df.columns:
+        out[c] = df[c].values
+    return finalize_part(out, "jarvis_edos", "edos_pdos-8-18-2021", sha)
+
+
 def src_aflow(cache):
     from huggingface_hub import hf_hub_download
     p = hf_hub_download("foundry-ml/dataset_debyet_aflow",
@@ -510,6 +574,7 @@ SOURCES = {
     "3dsc": src_3dsc,
     "3dsc_icsd": src_3dsc_icsd,
     "jarvis": src_jarvis,
+    "jarvis_edos": src_jarvis_edos,
     "aflow": src_aflow,
     "foundry": src_foundry,
     "mp_toolkit": src_mp_toolkit,

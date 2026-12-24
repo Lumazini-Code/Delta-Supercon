@@ -373,3 +373,22 @@ Dois bugs achados no caminho, corrigidos:
 - `upload_part` apagava as partes antigas só no disco local: o `part-000`
   único ficava no Hub junto com os `part-0000..N` novos e o merge lia as duas
   versões. Agora apaga no Hub o que não foi regravado.
+
+## JARVIS edos_pdos: DOS_EF (medido 2026-12-24)
+
+O figshare 14745327 (154 MB, zip com JSON de 55.659 registros: jid, atoms,
+edos_up de 300 pontos, pdos_elast) dá a coluna `DOS_EF`, que estava 100%
+ausente. Figshare bloqueia o IP local (403) — o ingest roda em HF Job.
+
+A grade de energia **não vem no arquivo**. Medida contra o XML do JARVIS
+(JVASP-90856, 5000 pontos): `edos_up = interp(linspace(-5, 9.95, 300))` com
+correlação 1.0000; **E_F cai no índice 100** (0.0 eV).
+
+O `edos_up` é normalizado pelo **NELECT** (nº de elétrons): a soma do array
+bate com 2×integral do DOS spin-up até E_F em 13 de 20 materiais (razão
+1.000–1.002); em 2 spin-polarizados a razão é 0.5 (o arquivo traz só o
+spin-up) e em 5 é 0.89–0.97 (versão diferente do XML). O valor gravado é o
+DOS em E_F (índice 100), não o array inteiro.
+
+Fonte `jarvis_edos` em `job_ingest.py`; prioridade 16 no merge
+(`N_SOURCES` subiu de 16 para 17 — o bitmask de fontes estava lotado).
