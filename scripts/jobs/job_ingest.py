@@ -51,7 +51,7 @@ NUMERIC_PROPS = {
 }
 CANONICAL_COLUMNS = [
     "material_id", "source", "source_version", "source_hash", "formula_reduced",
-    "spacegroup", "structure_cif", "family", "label_state", "Tc_K", "Tc_std",
+    "spacegroup", "structure_cif", "has_cif", "family", "label_state", "Tc_K", "Tc_std",
     "n_measurements", "Tc_censoring_L", "pressure_GPa", "pressure_state",
     "DOS_EF", "lambda", "omega_log", "debye_T", "e_above_hull", "band_gap",
     "missingness_mask", "quality_tier", "tc_flags", "n_structures", "split",
@@ -160,6 +160,10 @@ def finalize_part(df, source, version, sha):
     )
 
     has_struct = df["structure_cif"].astype(str).str.len() > 0
+    # has_cif existe para o merge decidir a linha vencedora sem decodificar o
+    # CIF (ele e ~78% dos bytes de cada parte); sem a coluna o merge le
+    # structure_cif inteiro na passada 1.
+    df["has_cif"] = has_struct.astype(bool)
     df["n_structures"] = np.where(has_struct, 1, 0)
 
     df["material_id"] = [
@@ -422,6 +426,114 @@ def src_jarvis_edos(cache):
     return finalize_part(out, "jarvis_edos", "edos_pdos-8-18-2021", sha)
 
 
+# --------------------------------------------------------------------------
+# phonondb.org: fonons de primeira ordem (debye_T, phonon_freq)
+# --------------------------------------------------------------------------
+# API JSON aberta (NSF, atualizada 2026-11-13): 4.000 materiais, 71.997
+# escalares. A lista (/api/materials?limit=200&offset=N) NAO traz os escalares
+# — eles vem do detalhe (/api/materials/<id>), ~0,65 s cada, entao sao 4.000
+# requisicoes (~5 min com 8 threads). Nao ha endpoint bulk (todos dao 404).
+#
+# Escalares uteis: debye_temperature (K), max_frequency (THz), gruneisen,
+# kappa_total (W/m/K), average_lifetime (ps). O canonical guarda debye_T (K)
+# e phonon_freq (cm^-1, como o matbench_phonons: 1 THz = 33.356 cm^-1).
+PHONONDB_LIST = "https://phonondb.org/api/materials?limit=200&offset=%d"
+PHONONDB_DETAIL = "https://phonondb.org/api/materials/%s"
+PHONONDB_CIF = "https://phonondb.org/api/materials/%s/cif"
+THZ_TO_CM1 = 33.35641
+
+
+def _pdb_get(url, timeout=60, retries=3):
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            last = e
+            if attempt == retries:
+                break
+            time.sleep(2 ** attempt)
+    raise last
+
+
+def src_phonondb(cache):
+    from concurrent.futures import ThreadPoolExecutor
+
+    # 1) lista paginada (200 por pagina, 20 paginas)
+    items = []
+    off = 0
+    while True:
+        raw = _pdb_get(PHONONDB_LIST % off)
+        d = json.loads(raw)
+        page = d.get("items") or []
+        items.extend(page)
+        off += len(page)
+        if not page or off >= int(d.get("total") or 0):
+            break
+    log.info("phonondb lista=%d", len(items))
+
+    # 2) detalhe de cada material (traz os escalares)
+    def detail(it):
+        mid = it["material_id"]
+        try:
+            d = json.loads(_pdb_get(PHONONDB_DETAIL % mid))
+        except Exception as e:
+            log.warning("phonondb detalhe falhou %s: %s", mid, str(e)[:80])
+            return None
+        sc = {}
+        for s in d.get("scalars") or []:
+            sc[s.get("name")] = s.get("value")
+        return {
+            "material_id": mid,
+            "formula_pretty": d.get("formula_pretty") or it.get("formula_pretty"),
+            "space_group_number": d.get("space_group_number"),
+            "debye_T": sc.get("debye_temperature"),
+            "max_frequency": sc.get("max_frequency"),
+            "gruneisen": sc.get("gruneisen"),
+            "kappa_total": sc.get("kappa_total"),
+        }
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        rows = [r for r in ex.map(detail, items) if r]
+    log.info("phonondb detalhes=%d", len(rows))
+
+    # 3) CIF de cada material (a estrutura e a do OQMD/MP/Alexandria)
+    def cif_of(r):
+        try:
+            return _pdb_get(PHONONDB_CIF % r["material_id"]).decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        cifs = list(ex.map(cif_of, rows))
+    log.info("phonondb cifs=%d", sum(1 for c in cifs if c))
+
+    out_rows = []
+    for r, cif in zip(rows, cifs):
+        red = reduce_formula(r.get("formula_pretty"))
+        if not red:
+            continue
+        mf = r.get("max_frequency")
+        out_rows.append({
+            "formula_reduced": red,
+            "spacegroup": str(r.get("space_group_number") or ""),
+            "structure_cif": cif,
+            "debye_T": r.get("debye_T"),
+            "phonon_freq": (float(mf) * THZ_TO_CM1) if isinstance(mf, (int, float)) else None,
+        })
+    df = pd.DataFrame(out_rows)
+    for c in NUMERIC_PROPS:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    out = empty_frame(len(df))
+    for c in df.columns:
+        out[c] = df[c].values
+    sha = hashlib.sha256(json.dumps(sorted(r["material_id"] for r in rows)).encode()).hexdigest()
+    return finalize_part(out, "phonondb", "phonondb-2026-11-13", sha)
+
+
 def src_aflow(cache):
     from huggingface_hub import hf_hub_download
     p = hf_hub_download("foundry-ml/dataset_debyet_aflow",
@@ -575,6 +687,7 @@ SOURCES = {
     "3dsc_icsd": src_3dsc_icsd,
     "jarvis": src_jarvis,
     "jarvis_edos": src_jarvis_edos,
+    "phonondb": src_phonondb,
     "aflow": src_aflow,
     "foundry": src_foundry,
     "mp_toolkit": src_mp_toolkit,

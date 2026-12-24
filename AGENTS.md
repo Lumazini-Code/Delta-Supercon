@@ -392,3 +392,26 @@ DOS em E_F (índice 100), não o array inteiro.
 
 Fonte `jarvis_edos` em `job_ingest.py`; prioridade 16 no merge
 (`N_SOURCES` subiu de 16 para 17 — o bitmask de fontes estava lotado).
+
+## phonondb.org: debye_T e phonon_freq (medido 2026-12-24)
+
+API JSON aberta (NSF, atualizada 2026-11-13): **4.000 materiais**, 71.997
+escalares. A lista (`/api/materials?limit=200&offset=N`) **não traz os
+escalares** — eles vêm do detalhe (`/api/materials/<id>`), ~0,65 s cada,
+então são 4.000 requisições (~2 min com 8 threads). Não há endpoint bulk
+(todos dão 404). O CIF sai em `/api/materials/<id>/cif` (3,5 KB cada).
+
+Escalares úteis: `debye_temperature` (K), `max_frequency` (THz),
+`gruneisen`, `kappa_total` (W/m/K), `average_lifetime` (ps). O canonical
+guarda `debye_T` (K) e `phonon_freq` em **cm⁻¹** (como o matbench_phonons,
+que vai até 3643): 1 THz = 33,35641 cm⁻¹.
+
+Resultado: 4.000 linhas, `debye_T` e `phonon_freq` preenchidos em 4.000/4.000,
+CIF em 4.000/4.000, 3.562 fórmulas únicas. Fonte `phonondb` em
+`job_ingest.py`, prioridade 17 no merge (`N_SOURCES` 17 → 18).
+
+**Bug corrigido no caminho**: o `CANONICAL_COLUMNS` do `job_ingest.py` não
+tinha `has_cif`, então o `finalize_part` (que devolve `df[CANONICAL_COLUMNS]`)
+descartava a coluna — e o merge lia `structure_cif` inteiro na passada 1, o
+que o próprio código diz para evitar. As partes de `jarvis_edos` e
+`phonondb` saíram sem a coluna e foram regeradas.
