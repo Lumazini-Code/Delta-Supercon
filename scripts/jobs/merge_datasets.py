@@ -97,13 +97,16 @@ _ELEM_RE = re.compile(r"([A-Z][a-z]?)([0-9]*\.?[0-9]*)")
 # Prioridade das fontes: menor numero = mais confiavel para desempatar.
 # DFT grande na frente; rotulo experimental depois; derivados por ultimo.
 SOURCE_PRIORITY = {
-    "mp_dump": 0, "mp_toolkit": 1, "oqmd_toolkit": 2, "alexandria": 3,
-    "jarvis_dft": 4, "aflow": 5, "gnome": 6, "omat24": 7,
-    "3dsc_mp": 8, "3dsc_icsd": 9, "foundry_superconductivity": 10,
-    "supercon_mdr": 11, "matbench_phonons": 12,
+    # mp_train e o MP v2022.10.28 (mesma base do mp_dump, cobertura maior):
+    # vem logo depois dele, para nao sobrescrever o que o mp_dump ja tem mas
+    # ganhar das demais bases de DFT.
+    "mp_dump": 0, "mp_train": 1, "mp_toolkit": 2, "oqmd_toolkit": 3,
+    "alexandria": 4, "jarvis_dft": 5, "aflow": 6, "gnome": 7, "omat24": 8,
+    "3dsc_mp": 9, "3dsc_icsd": 10, "foundry_superconductivity": 11,
+    "supercon_mdr": 12, "matbench_phonons": 13,
     # cod e experimental (CIF medido), nao DFT: entra depois das bases de DFT
     # para nao sobrescrever propriedade calculada, mas antes de nada.
-    "cod": 13, "aflow_debye": 14,
+    "cod": 14, "aflow_debye": 15,
 }
 DEFAULT_PRIORITY = 99
 N_SOURCES = 16          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
