@@ -3,12 +3,13 @@
 Levantamento feito em 2026-12-21. Números conferidos nas fontes citadas; onde a
 fonte não fecha o número, está marcado como "não confirmado".
 
-## 0. Estado de ingestão (2026-12-22)
+## 0. Estado de ingestão (2026-12-24)
 
 Três estados possíveis por fonte, e a diferença importa:
 
-- **canonical** — as linhas estão em `canonical.parquet`, contadas no
-  `audit.json` do repo `Lumazini-Code/delta-supercon`. É o que o treino vê.
+- **canonical** — as linhas estão em `canonical/{train,val,test}/*.parquet`,
+  contadas no `audit.json` do repo `Lumazini-Code/delta-supercon`. É o que o
+  treino vê.
 - **digest** — as partes Parquet existem em `parts/<fonte>/` no Hub, mas a
   consolidação ainda não rodou (ou rodou antes de a fonte entrar). Não está no
   canonical.
@@ -17,27 +18,38 @@ Três estados possíveis por fonte, e a diferença importa:
 O `audit.json` é a fonte autoritativa do primeiro estado; a listagem de
 `parts/*/*.parquet` é a do segundo.
 
-### 0.1 No canonical (13 fontes, 3.723.512 linhas)
+### 0.1 No canonical (20 fontes, 4.102.650 linhas)
 
-Do `audit.json` gerado em 2026-12-22T19:06:09Z. Gate 4/4.
+Do `audit.json` gerado em 2026-12-24T16:57:27Z (merge `6b2d4347`, 50 min em
+cpu-upgrade). Gate 4/4. 120 shards em `canonical/{train,val,test}/`.
 
 | Fonte | Linhas no canonical | Partes no Hub | Cobertura |
 |---|---:|---:|---|
-| Alexandria | 2.617.296 | 270 (1.114,6 MB) | parcial — o levantamento fala em 5,8 M estruturas |
-| GNoME | 520.786 | 28 (219,8 MB) | ~381 mil estáveis + o resto do summary |
-| OQMD (toolkit) | 455.100 | 52 (149,2 MB) | parcial — o dump completo tem 1,3 M+ |
+| Alexandria | 2.605.570 | 270 (1.114,6 MB) | parcial — o levantamento fala em 5,8 M estruturas |
+| GNoME | 494.136 | 28 (219,8 MB) | ~381 mil estáveis + o resto do summary |
+| OQMD (toolkit) | 452.798 | 52 (149,2 MB) | parcial — o dump completo tem 1,3 M+ |
+| COD | 372.440 | 81 (28.649 MB) | **completo** — 528.022 ids, 81 partes |
 | MP dump | 108.107 | 147 (496,5 MB) | parcial — 154.719 na v2022.10.28 |
-| Foundry/Stanev | 6.186 | 2 (0,8 MB) | ok |
-| COD | 4.267 | 1 (273,7 MB) | **amostra** — 5 shards em ingest (514.527 ids) |
+| MP train | 47.097 | 7 (98,4 MB) | MP v2022.10.28, cobertura maior que o mp_dump |
+| Foundry/Stanev | 6.184 | 2 (0,8 MB) | ok |
 | 3DSC_ICSD | 3.725 | 5 (0,3 MB) | ok |
 | 3DSC_MP | 3.496 | 2 (1,3 MB) | ok |
-| JARVIS-DFT | 2.344 | 6 (47,5 MB) | parcial — a base tem ~75–76 mil |
-| SuperCon MDR | 2.154 | 3 (0,9 MB) | ok |
+| UCI (Hamidieh) | 3.070 | 2 (0,4 MB) | ok — só composição, `has_cif=False` |
+| JARVIS-DFT | 2.343 | 5 (24,0 MB) | **93.902 linhas ingeridas**; 2.343 é o que "ganha" no coalesce |
+| SuperCon MDR | 2.152 | 2 (0,5 MB) | ok |
+| SCQuest | 1.483 | 3 (1,3 MB) | 42.337 fórmulas ingeridas; 1.483 é o que ganha no coalesce |
 | AFLOW | 29 | 22 (7,2 MB) | **bloqueio por IP** — ver §3.8.1 |
-| AFLOW Debye | 18 | (idem) | **na prática vazio** — `debye_T` tem 99,87% de ausência |
-| MP toolkit | 4 | 7 (74,1 MB) | **praticamente vazio** |
+| AFLOW Debye | 18 | (idem) | **na prática vazio** |
+| phonondb | 2 | 1 (0,5 MB) | 4.000 linhas ingeridas; 2 é o que ganha no coalesce |
 
-Total de partes no Hub: 605 arquivos, 2,8 GB.
+**Fontes ingeridas que não aparecem em `source`**: `jarvis_edos` (55.659
+linhas), `mp_phonon` (26.413), `phonondb` (4.000), `scquest` (42.337),
+`mp_train` (210.579). O campo `source` é a fonte de **menor prioridade
+numérica** que contribuiu qualquer coisa — se a fórmula já existe em
+`mp_dump`/`mp_train`, o crédito vai para ela. As propriedades entram pelo
+coalesce (é o que se vê no salto de `debye_T` e `phonon_freq`).
+
+Total de partes no Hub: **701 arquivos, 30,5 GB**.
 
 ### 0.2 Digest feito, fora do canonical
 
@@ -46,7 +58,39 @@ Total de partes no Hub: 605 arquivos, 2,8 GB.
 | **OMat24** | 59 (441,4 MB) | 1.171.316 linhas do split de 1M. **0 fórmulas novas** — todas já estão no canonical. |
 | **Matbench phonons** | 1 (0,2 MB) | 1.080 fórmulas, **0 novas**. |
 
-### 0.3 Não processados
+### 0.3 Preenchimento das propriedades (2026-12-24)
+
+| propriedade | preenchida | % | antes (2026-12-22) |
+|---|---:|---:|---:|
+| `DOS_EF` | 39.828 | 0,97% | **0%** |
+| `omega_log` | 32.615 | 0,79% | **0%** |
+| `lambda` | 23.119 | 0,56% | **0%** |
+| `phonon_freq` | 24.122 | 0,59% | 0,03% |
+| `debye_T` | 15.973 | 0,39% | 0,12% |
+| `pressure_GPa` | 777 | 0,02% | 0 (bug) |
+| `magmom` | — | 73,3% | 79,9% |
+| `band_gap` | — | 82,0% | 90,1% |
+| `e_above_hull` | — | 90,5% | 99,4% |
+| `formation_energy` | — | 90,4% | 99,5% |
+| `spacegroup`, `structure_cif` | — | 100% | 100% |
+
+`pressure_state`: measured 777 · ambient 17.716 · absent 4.084.157.
+
+**Rótulos**: superconductor **17.826** (eram 14.183) · confirmed_non_sc 2.865 ·
+unidentified 4.081.959. `tc_stats`: 21.686 com Tc, média 26,8 K, máx 294 K.
+
+**Tc alta**: Tc>100 K = **678** · Tc>150 K = **23** · Tc>200 K = **16** ·
+Tc>100 com CIF = **47**.
+
+**Famílias**: other 2.018.417 · heavy_fermion 1.205.997 · organic 315.184 ·
+oxide 293.897 · **hydride 169.816** (nova) · cuprate 50.555 · carbon 28.078 ·
+ferrite 11.068 · chevrel 9.638. Hidretos: 153 com Tc, 169.236 com CIF, 5.024
+com λ.
+
+**Splits**: train 2.317.319 · test 1.495.664 · val 289.667.
+**Tier**: A 3.359.854 · B 726.315 · D 16.463 · C 18.
+
+### 0.4 Não processados
 
 **Estrutura + DFT (§1):**
 
@@ -57,34 +101,47 @@ Total de partes no Hub: 605 arquivos, 2,8 GB.
 
 **Fônons e torre 2 (§2):**
 
-- **MP Phonon Database v1.1** — 26.413 compostos, 85 GB, Zenodo 20196565.
-- **PhononDB (Togo)**.
-- **Phonix** — ~20 mil compostos.
-- **λ e ω_log** — não existe banco aberto em escala; `missing_rate = 1.0` nos
-  dois. É o buraco real do plano, não uma fonte esquecida.
+- **Phonix** — ~20 mil compostos, fônons anharmônicos (v2026.03.28.1).
+- **SuperBand** — 2.474 supercondutores com estrutura de bandas (18 bandas ×
+  grade 32³). Dados no scidb.cn. Pesado e de nicho.
+- **Bases de triagem de hidretos** (computacionais): Jiang 29.754 estruturas,
+  Cerqueira 150.000 compostos, Sanna 1M+ — se publicarem λ e ω_log, seriam o
+  maior salto possível na torre 2.
 
 **Rótulos e Tc (§3):**
 
-- **UCI Superconductivity (Hamidieh)** — 21.263 supercondutores, só baseline de
-  composição (sem estrutura).
-- ⬜ **Zhang et al.** — 5.713 entradas SuperCon+ICSD.
-- **OSC-Superconductor** (FINAL-Bench) — 1K–10K entradas, materiais 2D.
-- **Extras do HF** — `shreyaspullehf/superconductor-3dsc`,
-  `shreyaspullehf/superconductor-dataset`, `atom-int-team/materials-project`,
-  `colabfit/*` (este último só foi usado para amostragem).
+- **SCDB** (isspfml.cn) — 3.239 materiais, 100% experimentais, 100% com DOI,
+  **`tc_under_pressure` em 919 = 1.501 pontos (pressão, Tc), 0–500 GPa**.
+  Overlap: 1.020 fórmulas, 1.015 já no canonical (5 novas). O valor é a
+  pressão, não fórmula nova.
+- **HTSC-2025** (github `xqh19970407/HTSC-2025`) — 140 materiais com CIF + tc.
+  138 fórmulas, 121 no canonical, **17 novas** (hidretos ternários Ca3H8W,
+  Sr3H8Ru, LiCa3H8 e B-C-N como Al(BN)5). Tc 0–160 K, média 27,3.
+- **AutoSuperCon** (arXiv 2611.15627) — 20.354 entradas / 6.793 supercondutores
+  com **8 parâmetros experimentais** (Hc2, gap, densidade de superfluido),
+  extraídos por LLM de 47 mil preprints, validados contra o NIMS SuperCon
+  (R²=0,96). **Sem link público de dados** no HTML do paper.
+- **Hutcheon et al.** — 222 hidretos de alta pressão (Tc computacional e
+  experimental).
+- **Zhang et al.** — 5.713 entradas SuperCon+ICSD. **Pular** — redundante com
+  `3dsc_icsd` e herda a licença comercial do ICSD.
+- **OSC-Superconductor** (FINAL-Bench) — 8,7K linhas, modelo de Hubbard
+  efetivo, **sem Tc e sem CIF**. Licença CC-BY-NC-4.0. **Não serve** — outro
+  problema físico (d-wave, bicamadas torcidas).
+- **Extras do HF** — `shreyaspullehf/superconductor-3dsc` (redundante com
+  3dsc_mp), `shreyaspullehf/superconductor-dataset` (texto, não material),
+  `colabfit/*` (conversões de JARVIS/MP/OQMD, redundante).
 
-### 0.4 O que fazer, em ordem
+### 0.5 O que fazer, em ordem
 
-1. **Terminar o ingest do COD** — 5 shards rodando (514.527 ids). Depois, rodar
-   o merge.
-2. **Completar o que está parcial e já tem pipeline**: JARVIS (2.344 de ~75 mil),
-   OQMD (455 mil de 1,3 M), Alexandria (2,6 M de 5,8 M), MP dump (108 mil).
-   Aqui o gargalo é tempo de Job, não código.
-3. **AFLOW** — 29 linhas é ruído. Retomar só quando o bloqueio por IP expirar
+1. **SCDB** — pressão (1.501 pontos), barato: API aberta, 130 páginas, ~3 min.
+2. **HTSC-2025** — 17 fórmulas novas, trivial (JSON + CIF no GitHub).
+3. **Bases de hidretos** (Jiang, Cerqueira, Sanna) — checar se publicam λ.
+4. **AutoSuperCon** — pedir os dados aos autores (Hc2 e gap em escala).
+5. **Completar o que está parcial e já tem pipeline**: OQMD (452 mil de 1,3 M),
+   Alexandria (2,6 M de 5,8 M), MP dump (108 mil).
+6. **AFLOW** — 29 linhas é ruído. Retomar só quando o bloqueio por IP expirar
    (§3.8.1); o caminho do `positions_fractional` já está validado.
-4. **Fônons** — MP Phonon DB é o próximo grande, e é o que destrava a torre 2.
-5. **λ e ω_log** — não é ingestão, é cálculo DFPT. Decisão de projeto, não de
-   pipeline.
 
 ## 1. Estrutura cristalina + propriedades DFT (grandes)
 
@@ -92,17 +149,15 @@ Estado: ✅ canonical · 🟡 digest (partes no Hub, fora do canonical) · ⬜ n
 
 | Dataset | Estado | Tamanho | Conteúdo | Acesso |
 |---|---|---|---|---|
-| **Materials Project (MP)** | ✅ canonical (108.107; parcial) | 154.719 estruturas na v2022.10.28 (Matbench Discovery); >200 mil entradas hoje | estrutura relaxada, energia de formação, e_above_hull, band gap, DOS, elasticidade, magnetismo | API com chave; dump público no Figshare (14 GB, `all_mp_tasks`) |
-| **OQMD** | ✅ canonical (455.100; parcial) | 1,3 milhão+ materiais (v1.7, maio/2025) | GGA-PBE consistente, formação, hull, estrutura | dump MySQL (~100 GB), oqmd.org/download |
+| **Materials Project (MP)** | ✅ canonical (108.107 + 47.097 mp_train) | 154.719 estruturas na v2022.10.28 (Matbench Discovery); >200 mil entradas hoje | estrutura relaxada, energia de formação, e_above_hull, band gap, DOS, elasticidade, magnetismo | API com chave; dump público no Figshare (14 GB, `all_mp_tasks`) |
+| **OQMD** | ✅ canonical (452.798; parcial) | 1,3 milhão+ materiais (v1.7, maio/2025) | GGA-PBE consistente, formação, hull, estrutura | dump MySQL (~100 GB), oqmd.org/download |
 | **AFLOW (AFLOWLIB)** | ✅ canonical (29; bloqueio por IP) | >3 milhões de compostos | estrutura, gap, Debye (modelo quase-harmônico), elasticidade | aflow.org, API REST |
-| **Alexandria** | ✅ canonical (2.617.296; parcial) | 5,8 milhões de estruturas (expansão 2025; 175 mil no hull); sAlex25 com 14 M fora do equilíbrio (forças/tensões) | estrutura, energia, hull | alexandria.icams.rub.de; sAlex no Matbench Discovery |
-| **JARVIS-DFT (NIST)** | ✅ canonical (2.344; parcial) | ~75–76 mil materiais | optb88vdw/TBmBJ, gap, fônons, dielétrico, 2D (JARVIS-2D) | jarvis.nist.gov, API |
+| **Alexandria** | ✅ canonical (2.605.570; parcial) | 5,8 milhões de estruturas (expansão 2025; 175 mil no hull); sAlex25 com 14 M fora do equilíbrio (forças/tensões) | estrutura, energia, hull | alexandria.icams.rub.de; sAlex no Matbench Discovery |
+| **JARVIS-DFT (NIST)** | ✅ canonical (2.343; 93.902 linhas ingeridas) | ~75–76 mil materiais | optb88vdw/TBmBJ, gap, fônons, dielétrico, 2D (JARVIS-2D) | jarvis.nist.gov, API |
 | **OMat24 (Meta FAIR)** | 🟡 digest (59 partes; 0 fórmulas novas) | 110 M+ cálculos DFT (101 M de treino, ~3,2 M materiais distintos) | energia, forças, tensão — feito para MLIP | Hugging Face `facebook/OMAT24` (LMDB/ASE) |
-| **GNoME (DeepMind)** | ✅ canonical (520.786) | 2,2 M estruturas (380 mil estáveis) | estrutura + energia | dump público (Figshare) |
-| **COD** | 🟡 amostra no canonical (4.267); 5 shards em ingest | 535.110 estruturas experimentais | CIF experimental | crystallography.net |
+| **GNoME (DeepMind)** | ✅ canonical (494.136) | 2,2 M estruturas (380 mil estáveis) | estrutura + energia | dump público (Figshare) |
+| **COD** | ✅ canonical (372.440) | 535.110 estruturas experimentais | CIF experimental | crystallography.net |
 | **ICSD** | ⬜ não processado (licença comercial) | ~300 mil estruturas experimentais (não confirmado) | CIF experimental | comercial (licença) |
-| **Matbench** | 🟡 `phonons` digerido (0 fórmulas novas) | 13 tarefas (ex.: phonons 1.265, dielectric 4.764, expt_gap 4.604) | benchmark com splits fixos | matbench.materialsproject.org |
-| **Matbench Discovery** | ⬜ WBM não ingerido (sAlex entrou via Alexandria) | MP 154.719 treino + WBM 256.963 teste + sAlex ~10 M | benchmark de descoberta | matbench-discovery.materialsproject.org |
 
 ## 2. Fônons e acoplamento elétron-fônon (torre 2)
 
@@ -110,12 +165,12 @@ Avaliação feita em 2026-12-24 (medições próprias; onde não confirmado, mar
 
 | Fonte | Tamanho | O que dá | Veredito |
 |---|---|---|---|
-| **JARVIS-DFT `modes`** (já baixado) | 13.910 de 93.902 registros | frequências de fônon no Γ; ω_log calculável para **10.778 fórmulas** | **fazer primeiro** — custo zero, maior ganho por esforço |
-| **JARVIS `edos_pdos`** | 48.469 materiais | DOS eletrônico (a coluna `DOS_EF`, hoje 100% ausente) | segundo, mesmo caminho |
-| **phonondb.org** (NSF, novo) | **4.000 materiais** | API JSON aberta: `debye_temperature`, `max_frequency`, `gruneisen`, `kappa_total`, `average_lifetime` | barato e imediato |
-| **MP Phonon DB v1.1** | 26.413 compostos, 85 GB | fônons, DOS, propriedades térmicas | o grande; Zenodo bloqueia o IP local (403 Anubis) → só via HF Job |
+| **JARVIS-DFT `modes`** | 13.910 de 93.902 registros | frequências de fônon no Γ; ω_log calculável para **10.778 fórmulas** | ✅ ingerido — 13.836 ω_log |
+| **JARVIS `edos_pdos`** | 48.469 materiais | DOS eletrônico (a coluna `DOS_EF`) | ✅ ingerido — 55.659 linhas, DOS_EF em 100% |
+| **phonondb.org** (NSF, novo) | **4.000 materiais** | API JSON aberta: `debye_temperature`, `max_frequency`, `gruneisen`, `kappa_total`, `average_lifetime` | ✅ ingerido — debye_T e phonon_freq em 4.000/4.000 |
+| **MP Phonon DB v1.1** | 26.413 compostos, 85 GB | fônons, DOS, propriedades térmicas | ✅ ingerido — 26.413 linhas, 87 tars em streaming |
 | **Phonix** | ~20.000 compostos | fônons anharmônicos, 6.800 com condutividade térmica | nicho (hidretos de alta pressão); baixa prioridade |
-| **λ e ω_log** | — | **não existe banco aberto em escala** | ver §2.2 |
+| **λ e ω_log** | — | **SCQuest deu 23.119 λ e 32.615 ω_log** | ver §2.2 |
 
 ### 2.1 ω_log sai do JARVIS `modes` (medido 2026-12-24)
 
@@ -135,21 +190,33 @@ materiais. Calculando ω_log = exp(mean(ln ω)) sobre os modos positivos:
 real é média sobre a zona de Brillouin). Serve como **proxy**, não como valor
 DFPT — tem de ir marcado em `prop_sources` e não pode ser tratado como medida.
 
-### 2.2 λ e ω_log: o buraco real
+### 2.2 λ e ω_log: o buraco começou a fechar
 
-Não há base aberta em escala. O que existe, medido:
+**SCQuest** (MaterialsAtlas) — API pública aberta, 52.459 grupos, 58.357
+resultados de Tc, pressão 0–600 GPa, Tc até 473 K. Campos do registro (medido
+em 371 registros de 200 grupos): `Tc_K` 89%, `pressure_GPa` 89%,
+**`lambda_value` 46,6%**, **`wlog_K` 44,7%**, `mu_star` 28%, `h_fraction`
+54%, `spacegroup_number` 70%, `geometry_cif` 46%, `ref_dois` 96%. No
+subconjunto Tc ≥ 150 (319 grupos, 574 registros): λ 46,7%, ω_log 45,5%,
+pressão 90,9%.
+
+É o único banco aberto encontrado com **λ e ω_log em escala**. Limites: o CIF
+(`/scquest/cifs/<id>.cif`) e o `api/export.csv` exigem login (Bearer no
+`localStorage`, chave `mtoolbox.authToken`); `Tc_kind` é `calc` em 73% dos
+registros (só `exp` entra em `Tc_K`); `mechanism` é `unknown` em 547 de 550.
+
+O que mais existe, medido:
 
 - **`kunyuan/dfpt-lambda-benchmark`** (GitHub) — **276 casos, 123 materiais
   únicos**, com `lambda_ref` e `omega_log_K` (264 dos 276). É benchmark de
   agente, não dataset de treino; serve como **validação**.
 - **JARVIS-SuperconDB** (figshare 21370572, 9,4 MB) — 165 materiais 2D com
-  cálculo de acoplamento elétron-fônon (McMillan–Allen–Dynes). Figshare dá 403
-  do IP local; HF Job alcança (foi assim com o MP dump).
+  cálculo de acoplamento elétron-fônon (McMillan–Allen–Dynes).
 - **Inversão de Allen–Dynes** — com Tc e ω_log, λ sai de
-  `Tc = (ω_log/1.2)·exp(−1.04(1+λ)/(λ−μ*(1+0.62λ)))`. Daria λ para as 381
-  fórmulas. **Mas é circular**: λ derivado de Tc não pode entrar como feature
-  de um modelo que prevê Tc (vazamento). Só serve como rótulo fraco da torre de
-  física, marcado e fora do caminho de predição.
+  `Tc = (ω_log/1.2)·exp(−1.04(1+λ)/(λ−μ*(1+0.62λ)))`. **Mas é circular**: λ
+  derivado de Tc não pode entrar como feature de um modelo que prevê Tc
+  (vazamento). Só serve como rótulo fraco da torre de física, marcado e fora do
+  caminho de predição.
 - **DFPT/EPW** — 10²–10⁵ core-hours por material (o próprio benchmark diz).
   Não escala; no máximo para algumas centenas escolhidas por valor de
   informação.
@@ -160,8 +227,13 @@ Não há base aberta em escala. O que existe, medido:
 |---|---|---|
 | ✅ **SuperCon (NIMS)** | 55.492 linhas em partes; 14.079 fórmulas com Tc | já no canonical |
 | ✅ **3DSC (Sommer et al. 2023)** | 3DSC_MP 11.546 linhas; 3DSC_ICSD 86.490 | já no canonical |
-| ⬜ **UCI (Hamidieh 2018)** | 21.263 linhas, 15.542 materiais, 15.295 fórmulas reduzidas. Overlap com `supercon_mdr`: 12.186; **novas: 3.109** | vale, mas é composição pura (sem CIF) → `has_cif=False`. Ganho modesto. |
-| ⬜ **Zhang et al. (5.713)** | SuperCon + ICSD | **pular** — redundante com `3dsc_icsd` (9.150 entradas / 86.490 estruturas) e herda a licença comercial do ICSD |
+| ✅ **UCI (Hamidieh 2018)** | 21.263 linhas, 15.542 materiais, 15.295 fórmulas reduzidas. Overlap com `supercon_mdr`: 12.186; **novas: 3.109** | ingerido — composição pura (sem CIF) → `has_cif=False` |
+| ✅ **SCQuest** | 42.337 fórmulas ingeridas (537 com Tc experimental) | ingerido — λ, ω_log, pressão, Tc |
+| ⬜ **SCDB** (isspfml.cn) | 3.239 materiais, 100% experimentais, 100% DOI. `tc_under_pressure` 919 (1.501 pontos, 0–500 GPa), `synthesis_pressure` 609. Famílias novas: nickelate 136, ruthenate 32, layered dichalcogenide 156, bismuth chalcogenide 36. Overlap: 1.020 fórmulas, 1.015 no canonical, 5 novas | **vale** — o valor é a pressão |
+| ⬜ **HTSC-2025** | 140 materiais com CIF + tc; 138 fórmulas, 121 no canonical, **17 novas**; Tc 0–160 K, média 27,3 | **vale** — trivial, 17 fórmulas novas |
+| ⬜ **AutoSuperCon** | 20.354 entradas / 6.793 supercondutores, 8 parâmetros experimentais (Hc2, gap, densidade de superfluido), R²=0,96 vs NIMS | **vale** — sem link público de dados |
+| ⬜ **Hutcheon et al.** | 222 hidretos de alta pressão | vale — pequeno |
+| ⬜ **Zhang et al. (5.713)** | SuperCon + ICSD | **pular** — redundante com `3dsc_icsd` e herda a licença comercial do ICSD |
 | ⬜ **OSC-Superconductor** (FINAL-Bench) | 8,7K linhas (active 2,0K / candidates 4,8K / submissions 2,0K). Colunas `t_ev`, `U_ev`, `A_dwave`, `sc_relevance` — modelo de Hubbard efetivo, **sem Tc e sem CIF**. Licença CC-BY-NC-4.0 | **não serve** — outro problema físico (d-wave, bicamadas torcidas), sem rótulo de Tc. No máximo teste OOD. |
 | ⬜ `shreyaspullehf/superconductor-3dsc` | 5.773 linhas = 3DSC_MP (4041/866/866) | **redundante** — já temos `3dsc_mp` |
 | ⬜ `shreyaspullehf/superconductor-dataset` | 1.086 documentos + 12.795 pares de busca semântica | texto, não material. Fora do escopo. |
@@ -170,28 +242,56 @@ Não há base aberta em escala. O que existe, medido:
 
 ### 3.1 Ordem de execução (2026-12-24)
 
-1. **ω_log + debye_T do JARVIS `modes`** — zero download, 10.778 fórmulas.
-2. **DOS_EF do JARVIS `edos_pdos`** — 48.469 materiais.
-3. **phonondb.org** — 4.000, API JSON.
-4. **MP Phonon DB v1.1** — via HF Job.
-5. **UCI** — 3.109 Tc novos, sem estrutura.
-6. **λ** — ingerir os dois conjuntos pequenos (165 + 123) como validação; decidir
-   se a inversão de Allen–Dynes entra como rótulo fraco marcado.
+1. **SCDB** — pressão (1.501 pontos), barato.
+2. **HTSC-2025** — 17 fórmulas novas, trivial.
+3. **Bases de hidretos** (Jiang, Cerqueira, Sanna) — checar se publicam λ.
+4. **AutoSuperCon** — pedir os dados aos autores.
+5. **UCI** — ✅ feito.
+6. **λ** — os dois conjuntos pequenos (165 + 123) como validação; decidir se a
+   inversão de Allen–Dynes entra como rótulo fraco marcado.
 
 ## 4. Leitura para o plano
 
 1. **Estrutura e propriedades escalares (DOS, gap, hull, Debye, fônons) têm de
    sobra** — MP, OQMD, AFLOW, Alexandria, JARVIS, OMat24, GNoME.
-2. **O gargalo é λ e ω_log** — não há base aberta em escala. Ou calculamos DFPT
-   para um subconjunto (HPC, não Kaggle), ou usamos fônons/Debye como proxy e
-   tratamos λ como ausente (reforça o cuidado MNAR do README §2.1).
-3. **Supercondutividade rotulada é pequena e enviesada**: SuperCon ~16 mil
-   compostos, 3DSC_MP só 5,7 mil com estrutura, e a cobertura de DFT é dominada
-   por convencionais.
+2. **O gargalo era λ e ω_log** — o SCQuest deu 23.119 λ e 32.615 ω_log (0,56% e
+   0,79% do canonical). Ainda é ralo, mas deixou de ser zero. O caminho agora é
+   densificar: bases de hidretos (Jiang, Cerqueira, Sanna) e AutoSuperCon.
+3. **Supercondutividade rotulada cresceu**: 17.826 supercondutores (eram
+   14.183), 678 com Tc>100 K, 23 com Tc>150 K, 16 com Tc>200 K. A cobertura de
+   DFT continua dominada por convencionais.
 4. **Duplicatas e proveniência são reais**: MP, OQMD, AFLOW e Alexandria
    compartilham estruturas do ICSD e têm polimorfos; o 3DSC_ICSD tem 86 mil
    estruturas para 9 mil entradas (múltiplas temperaturas de cristal). Dedupe
    por id de material e split por família continuam obrigatórios.
+
+## 4.1 Comparação com o que outras redes usam
+
+Da revisão *Machine Learning for Superconductor Discovery* (ACS Omega 2026,
+PMC13261481), a tabela de bases usadas nos treinos:
+
+| base | tamanho | nós temos |
+|---|---|---|
+| SuperCon (Stanev) | 16.400 | ✅ 2.152 no canonical (55.492 linhas nas partes) |
+| SuperCon (Hamidieh/UCI) | 21.263 | ✅ ingerido |
+| SuperCon (Zhang) | 13.138 | ✅ via supercon_mdr |
+| SuperCon (Dan) | 13.000 | ✅ via supercon_mdr |
+| SuperCon (Pereti) | 16.395 | ✅ via supercon_mdr |
+| 3DSC_MP / 3DSC_ICSD | 5.759 / 9.150 | ✅ |
+| Zhang et al. (SuperCon+ICSD) | 5.713 | ❌ descartado (redundante com 3dsc_icsd) |
+| Liu et al. | 2.500 | ❌ |
+| JARVIS-DFT | 55.723 | ✅ 93.902 linhas |
+| Hutcheon (hidretos) | 222 | ❌ |
+| Jiang (hidretos) | 29.754 | ❌ |
+| Cerqueira (hidretos) | 150.000 | ❌ |
+| Sanna (hidretos) | 1M+ | ❌ |
+| Wines et al. | 1.079 | ❌ |
+
+**Veredito: o banco está pronto para treinar.** Em volume rotulado somos
+maiores que qualquer uma dessas redes — 17.826 supercondutores contra 16.400 do
+SuperCon e 14.909 do 3DSC somado. O que ainda falta não é volume, é
+**profundidade de propriedade**: pressão (0,02%), λ (0,56%) e ω_log (0,79%)
+continuam ralos, e é isso que limita a torre 2.
 
 ## 5. Curadoria: filtrar, montar, reprocessar e organizar
 
@@ -462,9 +562,34 @@ Kaggle (treino GNN / two-tower)
 - Russell & Norvig, *AIMA* — 13.5, 19.4, 21.5 (livro do catálogo)
 - Estado de ingestão (§0) — `audit.json` do repo
   https://huggingface.co/datasets/Lumazini-Code/delta-supercon (gerado em
-  2026-12-22T04:07:33Z) para o canonical; listagem de `parts/*/*.parquet` do
-  mesmo repo para o estado de digest. Contagens de partes e bytes medidas em
-  2026-12-22 via `HfApi.dataset_info(files_metadata=True)`.
+  2026-12-24T16:57:27Z, merge `6b2d4347`) para o canonical; listagem de
+  `parts/*/*.parquet` do mesmo repo para o estado de digest. Contagens de
+  partes e bytes medidas em 2026-12-24 via
+  `HfApi.dataset_info(files_metadata=True)`.
+- SCQuest (MaterialsAtlas) — https://materialsatlas.org/scquest/ ; API
+  `/scquest/api/structures` (lista e detalhe abertos; CIF e `export.csv`
+  exigem Bearer do `localStorage`, chave `mtoolbox.authToken`). Medido em
+  2026-12-24: 52.459 grupos, 58.357 resultados de Tc, pressão 0–600 GPa, Tc até
+  473 K.
+- SCDB (Superconductor Database) — http://isspfml.cn/ ; API
+  `/api/v1/materials` (3.239 materiais, 100% experimentais, 100% com DOI,
+  `tc_under_pressure` em 919 = 1.501 pontos, 0–500 GPa). Medido em 2026-12-24.
+- HTSC-2025 — https://github.com/xqh19970407/HTSC-2025 ; arXiv 2506.03837
+  (Han, Gao et al., 2026). 140 materiais com CIF + tc, Tc 0–160 K.
+- AutoSuperCon — arXiv 2611.15627 (Manium, Geisler, Hirschfeld, Coldea, 2026).
+  20.354 entradas / 6.793 supercondutores, 8 parâmetros experimentais, R²=0,96
+  contra o NIMS SuperCon. Sem link público de dados no HTML do paper.
+- SuperBand — https://github.com/ljcj007/SuperBand ; 2.474 supercondutores com
+  estrutura de bandas (18 bandas × grade 32³), dados no scidb.cn.
+- Revisão de ML para supercondutores — Zhang, Zhong et al., ACS Omega 11(22),
+  31853–31876 (2026) — https://pmc.ncbi.nlm.nih.gov/articles/PMC13261481/ ;
+  tabela de bases usadas nos treinos em §4.1.
+- JARVIS `edos_pdos` — figshare 14745327 (55.659 registros, `edos_up` de 300
+  pontos; grade `linspace(-5, 9.95, 300)`, E_F no índice 100, normalizado pelo
+  NELECT).
+- phonondb.org — https://phonondb.org/api/materials (4.000 materiais, 71.997
+  escalares; a lista não traz escalares, vêm do detalhe).
+- UCI Superconductivity (Hamidieh 2018) — https://doi.org/10.24432/C53P47
 - OMat24: dados em https://dl.fbaipublicfiles.com/opencatalystproject/data/omat/
   (não no Hub — o repo `facebook/OMAT24` só tem README e `references/`);
   split de 1M em `251210/omat24_1M_251210.tar.gz`, 2,27 GB, 1.009.850 linhas
