@@ -116,9 +116,13 @@ SOURCE_PRIORITY = {
     # MP Phonon Database v1.1 (Zenodo 20196565): fonons do MP, 26.413
     # materiais. Mesma base do mp_dump/mp_train, propriedade de fonon.
     "mp_phonon": 18,
+    # UCI (Hamidieh 2018): rotulos de Tc, so composicao (sem CIF). Entra
+    # depois das fontes com estrutura para nao sobrescrever Tc medido com
+    # estrutura por um rotulo de composicao.
+    "uci": 19,
 }
 DEFAULT_PRIORITY = 99
-N_SOURCES = 19          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
+N_SOURCES = 20          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
 
 # Colunas lidas na passada 1: as propriedades + o que decide Tc e a fonte.
 # pressure_GPa entra aqui e e coalescida como Tc (max entre fontes): ela nao

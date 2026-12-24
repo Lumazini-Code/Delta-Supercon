@@ -640,6 +640,35 @@ def src_mp_phonon(cache):
     return finalize_part(out, "mp_phonon", "mp-phonon-v1.1", sha)
 
 
+# --------------------------------------------------------------------------
+# UCI Superconductivity (Hamidieh 2018): rotulos de Tc, so composicao
+# --------------------------------------------------------------------------
+# 21.263 linhas, 15.542 materiais unicos, Tc 0.00021-185 K. Sem estrutura
+# cristalina (has_cif=False) — e baseline de composicao, nunca entrada da
+# torre de fisica. Overlap medido com supercon_mdr: 12.186 de 15.295 formulas
+# reduzidas; 3.109 novas.
+UCI_URL = "https://archive.ics.uci.edu/static/public/464/superconductivty+data.zip"
+
+
+def src_uci(cache):
+    import zipfile
+
+    p = download(UCI_URL, cache / "uci_superconductivity.zip")
+    sha = sha_of(p)
+    with zipfile.ZipFile(p) as z:
+        name = next(n for n in z.namelist() if n.endswith("unique_m.csv"))
+        raw = z.read(name)
+    df = pd.read_csv(io.BytesIO(raw))
+    log.info("uci linhas=%d", len(df))
+
+    out = empty_frame(len(df))
+    out["formula_reduced"] = df["material"].map(reduce_formula)
+    out["Tc_K"] = pd.to_numeric(df["critical_temp"], errors="coerce")
+    out["spacegroup"] = ""
+    out["structure_cif"] = ""
+    return finalize_part(out, "uci", "uci-hamidieh-2018", sha)
+
+
 def src_aflow(cache):
     from huggingface_hub import hf_hub_download
     p = hf_hub_download("foundry-ml/dataset_debyet_aflow",
@@ -795,6 +824,7 @@ SOURCES = {
     "jarvis_edos": src_jarvis_edos,
     "phonondb": src_phonondb,
     "mp_phonon": src_mp_phonon,
+    "uci": src_uci,
     "aflow": src_aflow,
     "foundry": src_foundry,
     "mp_toolkit": src_mp_toolkit,
