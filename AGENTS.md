@@ -516,3 +516,22 @@ Limites do export: **1.000 linhas por chamada** (acima disso 400 "More than
 filtro (`tc_min`/`tc_max`, `kind`, `family`, `p_min`). A lista dá 100 por
 página (525 páginas) e o detalhe ~14 req/s com 8 threads → 52.459 grupos em
 ~1 h.
+
+## Viewer do Hub: filtro quebrado por tamanho (2026-12-24)
+
+O filtro do dataset viewer do Hub **não funciona** no canonical: o endpoint
+`/filter` devolve **503 "the dataset index is loading"** em 100% das
+tentativas (4/4, ~20 s cada). O `/statistics` responde 200 mas com
+`partial: true` e `num_examples: 2.651.247` de 4.098.095 — o índice nunca
+termina de carregar. `first-rows`, `parquet` e `size` funcionam (0,2 s).
+
+Não é exclusivo do nosso dataset: `stanfordnlp/imdb` deu 200/200/503 em três
+tentativas seguidas, então o serviço está instável de forma geral — mas no
+nosso caso é permanente, porque o índice é grande demais (25,9 GB de parquet,
+99,9 GB em memória, 40 shards).
+
+**Saída**: página própria em `preview/supercon-curado/` (aba Artefatos) com os
+14.183 supercondutores (Tc > 0) em `data.js` (1,6 MB, colunar) e filtro no
+cliente por fórmula, família, fonte, tier, CIF, Tc e nº de propriedades
+preenchidas. Números conferidos contra o audit: 4.547 com CIF, 1.568 tier A,
+926 com ≥7 props, 2 com Tc > 150.
