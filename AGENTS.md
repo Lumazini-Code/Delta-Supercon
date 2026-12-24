@@ -816,3 +816,28 @@ nenhum — a diferenca teria de ser maior que ~46% relativo.
 lambda, 15.461 linhas) com loss mascarada; nao para n=11 isolado (aumenta sc
 161->164 e deixa lambda faltando em 82,8%). Antes disso, curva de aprendizado
 no regime completo.
+
+
+## Curva de aprendizado do regime completo (2026-12-24)
+
+`scripts/analysis/learning_curve.py` (train 125 sc / val 18) e
+`learning_curve_cv.py` (5-fold CV nos 161 sc), Jobs `6b2da81cb24e6835cb65ddcb`
+e `6b2da89eb368fc37d99a2b41`. Alvo log(Tc), features so as 12 propriedades
+numericas (sem CIF), MAE em log(Tc).
+
+CV sobre os 161 (sd log(Tc) 1,292): RF 1,048 (n=20) -> 0,927 (40) -> **0,857
+(60)** -> 0,950 (80) -> 0,883 (100) -> 0,909 (120); baseline (media do treino)
+~0,99 em todos. Ridge e PIOR que o baseline (1,757 -> 1,094). Nulo (rotulos
+embaralhados, RF n=120): 1,054 +- 0,022 — acima do baseline, sem vazamento.
+
+**Leitura**: a curva **platoa em n~60** (~10% abaixo do baseline, longe do
+erro de treino 0,48). Mais linhas do mesmo tipo nao ajudam; o gargalo e a
+feature (falta estrutura/CIF e as propriedades ausentes), nao o numero de
+linhas. Com a divisao fixa train/val (125/18) a curva e ainda mais ruidosa:
+RF val 0,960/0,992/0,908 vs baseline 0,956.
+
+Consequencia: expandir para n>=9 so vale junto com encoder de estrutura;
+sozinho o regime completo nao tem sinal (9% de ganho sobre prever a media).
+
+Nota do processo: o DATASETS.md tem 0.3.1 e 0.3.2; ao inserir 0.3.2 o bloco
+"Como foi feito" ficou orfao depois dela — mover de volta para dentro da 0.3.1.

@@ -171,6 +171,45 @@ bytes). Grava `data/{train,val,test}.parquet` com `row_group_size` limitado
 por bytes de CIF (150 MB, o viewer do Hub recusa row group acima de 300 MB) e
 card com `configs/data_files` + `dataset_info.features`.
 
+
+### 0.3.2 Curva de aprendizado do regime completo (2026-12-24)
+
+Medido em 2026-12-24 (`scripts/analysis/learning_curve.py` e
+`learning_curve_cv.py`; Jobs `6b2da81cb24e6835cb65ddcb` e
+`6b2da89eb368fc37d99a2b41`). Alvo `log(Tc)` dos supercondutores, features só
+as 12 propriedades numéricas (**sem** a estrutura — é o modelo tabular, não o
+CGCNN/MACE do PREREG). Métrica: MAE em `log(Tc)` (mesma unidade, sem dividir
+por y).
+
+**5-fold CV sobre os 161 supercondutores** (sd de `log(Tc)` = 1,292):
+
+| n de treino por fold | RF MAE | baseline (média) |
+|---:|---:|---:|
+| 20 | 1,048 ± 0,057 | 1,013 |
+| 40 | 0,927 ± 0,088 | 0,984 |
+| 60 | 0,857 ± 0,107 | 0,983 |
+| 80 | 0,950 ± 0,118 | 1,000 |
+| 100 | 0,883 ± 0,078 | 0,992 |
+| 120 | 0,909 ± 0,085 | 0,998 |
+
+Ridge (linear, 12 features cruas) é **pior que o baseline** em todos os
+tamanhos (1,757 → 1,094). O **nulo** (rótulos embaralhados, RF n=120) dá
+**1,054 ± 0,022** — acima do baseline, então não há vazamento.
+
+**Leitura**: o RF cai de 1,05 (n=20) para ~0,86–0,91 e **platôa a partir de
+n≈60**, sempre ~10% abaixo do baseline e longe do erro de treino (~0,48). Ou
+seja: dentro dos 161 supercondutores, mais linhas do mesmo tipo **não** ajudam
+(a curva já achatou em n=60) — e o teto é baixo (~9% de ganho sobre prever a
+média). Com a divisão train/val fixa do dataset (125 sc treino, 18 val) a
+curva é ainda mais ruidosa: RF val = 0,960 / 0,992 / 0,908 (n=30/60/120)
+contra baseline 0,956.
+
+**Consequência**: (1) o regime completo não tem sinal suficiente sozinho; (2)
+o platô em n≈60 diz que o gargalo não é quantidade de linhas, é o que o
+modelo enxerga — a estrutura (CIF) e/ou as propriedades que faltam; (3) se
+expandir, tem de ser com feature melhor (encoder de estrutura), não só mais
+linhas — a expansão para n≥9 (§0.3.1) só vale junto com isso.
+
 ### 0.4 Não processados
 
 **Estrutura + DFT (§1):**
