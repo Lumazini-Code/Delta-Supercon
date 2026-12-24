@@ -495,3 +495,24 @@ login (401) — a estrutura não vem aberta, só os escalares. `Tc_kind` é
 `calc` em 402 de 550 registros (73%), `exp` em 61 (11%) e vazio em 87;
 `mechanism` é `unknown` em 547 de 550. Rate: 200 detalhes em 13,8 s com 8
 threads (14,4 req/s) → 52.459 grupos ≈ 1 h.
+
+## SCQuest: como autenticar (2026-12-24)
+
+O login do MaterialsAtlas **não é cookie** — é um Bearer token guardado no
+`localStorage` do navegador, chave `mtoolbox.authToken` (43 chars). O
+contexto do Playwright não herda a sessão do Chrome do usuário (2040 cookies,
+nenhum do materialsatlas), então o caminho é ler o token do navegador logado:
+
+```
+playwright.browser_evaluate -> localStorage.getItem('mtoolbox.authToken')
+```
+
+e passar ao Job como `--secrets SCQUEST_TOKEN`. Com ele funcionam
+`/scquest/cifs/<id>.cif` e `/scquest/api/export.csv`; sem ele, só a lista e o
+detalhe (que já trazem os escalares).
+
+Limites do export: **1.000 linhas por chamada** (acima disso 400 "More than
+1,000 results match"); `page`/`limit` são ignorados, então a partição é por
+filtro (`tc_min`/`tc_max`, `kind`, `family`, `p_min`). A lista dá 100 por
+página (525 páginas) e o detalhe ~14 req/s com 8 threads → 52.459 grupos em
+~1 h.
