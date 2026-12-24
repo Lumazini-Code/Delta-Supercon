@@ -548,3 +548,28 @@ O `_scq_get` fazia 3 retries com backoff em 429: com 23.489 CIFs o Job ficou
 429 falha na hora e a fase de CIF para, gravando os escalares (lambda,
 omega_log, pressure_GPa, Tc) que não dependem da cota. Para pegar os CIFs,
 rodar de novo depois das 00:00 UTC.
+
+## Merge 2026-12-24 (Job 6b2d4347): 4.102.650 linhas, 120 shards
+
+50 min em cpu-upgrade. Passada 1: 701 partes → 4.102.650 fórmulas (eram
+4.098.095, +4.555). Passada 2: 4.086.169 CIFs. Escrita: 120 shards em
+canonical/{train,val,test}/ (o split virou diretório, frontmatter com os três).
+
+Fontes novas no canonical: `mp_train` 47.097, `uci` 3.070, `scquest` 1.483,
+`phonondb` 2. `mp_phonon` e `jarvis_edos` **não aparecem em `source`** — o
+campo é a fonte de menor prioridade numérica que contribuiu qualquer coisa, e
+as fórmulas deles já existem em mp_dump/mp_train; as propriedades entraram
+pelo coalesce (debye_T 0,12% → 0,39%, phonon_freq 0,03% → 0,59%).
+
+| propriedade | preenchida | antes |
+|---|---|---|
+| DOS_EF | 39.828 (0,97%) | 0% |
+| omega_log | 32.615 (0,79%) | 0% |
+| lambda | 23.119 (0,56%) | 0% |
+| phonon_freq | 24.122 (0,59%) | 0,03% |
+| debye_T | 15.973 (0,39%) | 0,12% |
+| pressure_GPa | 777 (0,02%) | 0 (bug) |
+
+`pressure_state`: measured 777, ambient 17.716, absent 4.084.157.
+`family`: hydride 169.816 (nova). Supercondutores: 17.826 (eram 14.183).
+tc_stats: 21.686 com Tc, média 26,8 K, máx 294 K. Gate 4/4 ok.
