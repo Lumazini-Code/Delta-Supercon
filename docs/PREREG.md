@@ -399,15 +399,37 @@ ordenada por path. Os shards regravados, com o sha256 que o Job lê:
 n de treino por tarefa `[1.845.379, 2.017.447, 2.015.746, 1.709.928]`;
 47 shards com treino ou val (2.018.266 train · 252.368 val).
 
-**Épocas observadas até o fechamento deste registro** (MAE normalizado na val,
-baseline = prever a média do treino):
+**Resultado da segunda tentativa (Job concluído em 2026-12-25T13:58:10Z,
+2597 s de execução, 6 épocas).** Early stopping na época 5 (patience 3);
+melhor época = 2, score 0,4838. MAE normalizado na val, baseline = prever a
+média do treino:
 
 | época | loss | score | band_gap | e_above_hull | formation_energy | magmom |
 |---:|---:|---:|---:|---:|---:|---:|
 | 0 | −0,8404 | 0,5711 | 0,345 | 0,610 | 0,576 | 0,753 |
 | 1 | −1,0696 | 0,5207 | 0,526 | 0,586 | 0,673 | 0,297 |
-| 2 | −0,6453 | 0,4838 | 0,398 | 0,596 | 0,634 | 0,308 |
+| **2** | **−0,6453** | **0,4838** | 0,398 | 0,596 | 0,634 | 0,308 |
+| 3 | −1,0360 | 0,4880 | 0,337 | 0,635 | 0,649 | 0,330 |
+| 4 | −0,8804 | 0,6308 | 0,789 | 0,684 | 0,637 | 0,413 |
+| 5 | −0,9163 | 0,5411 | 0,501 | 0,641 | 0,664 | 0,358 |
 | **baseline** | — | — | 0,525 | 0,682 | 0,601 | 0,440 |
+
+**Leitura.** Na melhor época (2) as 4 tarefas batem o baseline: band_gap −24%,
+e_above_hull −13%, formation_energy −5%, magmom −30%. O score oscila muito
+entre épocas (0,48–0,63) e a loss não é monótona — o treino não convergiu em 6
+épocas; o early stopping pegou o melhor ponto da oscilação. `formation_energy`
+é a tarefa mais fraca (−5%, dentro do ruído) e `band_gap` a mais instável
+(0,337 na época 3 vs 0,789 na 4).
+
+**Artefatos (no Hub, `Lumazini-Code/delta-supercon-pretrain-graphs`):**
+
+| arquivo | tamanho | sha256 |
+|---|---:|---|
+| `pretrain_cgcnn_scale.pt` | 0,21 MB | `b91624181fdc65a7…` (LFS) |
+| `pretrain_cgcnn_scale.json` | <0,01 MB | stats: best, history, mu, sd, tasks, shards |
+
+O `.pt` guarda `state` (pesos da melhor época), `mu`, `sd` e `best`.
+`mu = [0.2496, 0.3791, −41.9786, 1.3815]`, `sd = [0.7842, 0.6075, 57.0889, 4.8290]`.
 
 **Critério e hipótese não mudam.** H5, a métrica (MAE em `log(Tc)` por 5-fold
 CV nos 161 supercondutores do `Delta-Supercon-distilled`), o critério de
@@ -416,6 +438,9 @@ de permutação) e o split congelado são os mesmos do Anexo A. A segunda
 tentativa muda **só** a identidade dos arquivos (hashes acima) e o código dos
 guardrails; nenhum hiperparâmetro, seed, arquitetura ou alvo foi alterado em
 relação ao que o Anexo A declarou.
+
+**Próximo passo (fase 2, não executado):** fine-tune da cabeça de Tc sobre
+estes pesos, conforme o Anexo A.
 
 
 ## Fontes
