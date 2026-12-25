@@ -196,6 +196,7 @@ quê, e se o resultado foi afetado.
 | 2026-12-22 | Nova família `organic` (9.739 linhas) e coluna `is_organic`; 6.145 linhas mudaram de família (oxide/other/carbon → organic). | O `infer_family` classificava qualquer fórmula com O como `oxide`, pegando 2.112 orgânicos. | Sim — muda a estratificação por família e o holdout. |
 | 2026-12-24 | **O dataset passou a 24 fontes e 4.102.672 linhas**, `Tc_K = 0` anulado (3.848 linhas; `tc_stats` 21.716 → 17.868, média 26,9 → 32,8 K). Criado `Delta-Supercon-distilled` (1.088 linhas com as 12 propriedades completas). | Merge `6b2d8feb`; novas fontes scdb, htsc2025, cerqueira_hydride; correção do zero em `finalize_part`/`merge_datasets`. | Sim — todos os n do §2 são de 2026-12-22 e não valem mais; o regime completo tem 1.088 linhas (18 sc no teste). |
 | 2026-12-24 | **O limiar X do atalho de missingness (§8) foi parcialmente medido**: a AUC só com os 12 bits de ausência é 0,960 no dataset inteiro e 0,707 em n_props ≥ 9; só com `n_props` é 0,874 / 0,627. | `scripts/analysis/measure_shortcut.py`. | Ainda não — o X da ablação continua a declarar; este é o teto do atalho, não a ablação. |
+| 2026-12-25 | **Segunda tentativa de treino do Anexo A** (Job 6b2e6c4c1ba84414f292d947): a primeira (6b2e50321ba84414f29281ae) morreu na epoca 0 com loss/MAE/score nan porque o GNoME grava Bandgap=inf (14.565 linhas) e o inf chegou ao canonical e aos grafos. 16 shards de grafos e 6 do canonical regravados; 3 guardrails no codigo. Hashes de arquivos e bancos na secao nova. | np.isnan nao pega inf; a media do z-score saiu inf e contaminou pesos, loss e MAE sem erro. | **Nao** - nenhum numero da primeira tentativa foi produzido; hiperparametros, seed, arquitetura e alvos sao os mesmos do Anexo A. |
 
 ## 10. Reprodutibilidade
 
@@ -300,6 +301,122 @@ magmom −14%). A variância entre épocas é grande (e_above_hull oscila 0,38�
 magmom 1,51–1,79) — sinal de que o modelo ainda não convergiu e que a seleção
 de época precisa de early stopping pela val, não da última época. Próximo passo:
 escala total (3,7 M) com early stopping e depois o fine-tune da cabeça de Tc.
+
+### Anexo A — Segunda tentativa de treino (2026-12-25)
+
+**Por que existe uma "segunda tentativa".** A primeira execução em escala
+(Job `6b2e50321ba84414f29281ae`, `pretrain-scale-full`, t4-medium, 30 épocas,
+patience 3, criado 2026-12-25T11:14:58Z) morreu na época 0 com
+`loss=nan score=nan maes=[nan, nan, nan, nan] bases=[nan, 0.682, 0.601, 0.44]`.
+Causa: o `stable_materials_summary.csv` do GNoME grava `Bandgap = inf` literal
+para materiais metálicos (14.565 de 554.054 linhas); o `inf` chegou ao
+canonical (14.053 linhas) e aos grafos do pré-treino (9.278 células, com
+`m=1` porque `inf == inf`). A média do z-score da tarefa 0 saiu `inf`
+(`media treino=[inf, 0.379, -41.979, 1.382]`), o z-score virou `nan`, a loss
+virou `nan` e os pesos viraram `nan` no primeiro `opt.step()` — sem exceção
+e sem erro. **Nenhum resultado da primeira tentativa é utilizável**; ela não
+produziu número algum.
+
+**Correções de dado (aplicadas antes da segunda tentativa).**
+
+- `Lumazini-Code/delta-supercon-pretrain-graphs`: 16 shards regravados com
+  `y` não finito → `NaN` e `m` → 0 (9.278 células de `band_gap` nos shards
+  0019–0025, 0072, 0073; mais `magmom`/`e_above_hull` em splits de val/test
+  nos shards 0058–0063, 0068). Verificado: 0 `inf` e 0 `m=1` não finito nos
+  76 shards.
+- `Lumazini-Code/delta-supercon`: 6 shards do canonical regravados com
+  `band_gap` inf → `NaN`, bit de `band_gap` limpo no `missingness_mask`,
+  `band_gap:<prio>` removido do `prop_sources` e `quality_tier` recalculado
+  nas linhas afetadas (`canonical/test/part-0114`, `part-0117`;
+  `canonical/train/part-0115`, `part-0118`; `canonical/val/part-0116`,
+  `part-0119`). Verificado: 0 `inf`.
+
+**Correções de código (guardrails).** Três, todas necessárias — as duas
+últimas só apareceram depois que o guardrail anterior passou a rodar:
+
+1. `pretrain_cgcnn_scale.py`: `Shard` mascara alvo não finito; o z-score só
+   usa valores finitos (loga quantos ignorou); aborta com ERROR se `mu_t`/`sd_t`
+   não forem finitos; aborta se a loss de um batch não for finita (com época,
+   shard e step).
+2. `hetero_nll`: o alvo não finito é neutralizado com
+   `torch.where(isfinite, tgt, 0)` **antes** de multiplicar pela máscara —
+   `nan * 0 = nan` fazia a loss morrer no primeiro batch (Job
+   `6b2e68991ba84414f292cfb9`).
+3. `CGC.forward`: `deg_node.unsqueeze(1).clamp_min(1.0)` — o shard
+   `graphs-0062` tem 25 nós de grau 0 (12 estruturas com átomo isolado) e
+   `new / deg_node` dava `inf` (Job `6b2e69b61ba84414f292d247`, step 200).
+
+**Identidade do treino (segunda tentativa).**
+
+| item | valor |
+|---|---|
+| Job | `6b2e6c4c1ba84414f292d947` (`pretrain-scale-full-fix3`) |
+| criado | 2026-12-25T13:14:52Z |
+| flavor / comando | t4-medium · `uv run /data/pretrain_cgcnn_scale.py --epochs 30 --patience 3` |
+| commit do repositório | `5d1749a2db34abe48c536d138dc115258b59f4ec6d2341e4806f8104102f37e5` |
+| script executado | `pretrain_cgcnn_scale.py` sha256 `7841f3522a63394321f0200912fbd82a4254f7bb8c79c6281e35d63260f7256c` (idêntico no repo e na cópia do bucket que o Job lê) |
+| bucket do script | `hf://buckets/Lumazini-Code/jobs-artifacts/pretrain-20261225T131449/pretrain_cgcnn_scale.py` |
+| script dos grafos | `pretrain_graphs.py` sha256 `4ea32e26c27a1bc6b82d0c4ee64441c7729034ddfb972b97da753986e8a773dc` |
+| dataset de grafos | `Lumazini-Code/delta-supercon-pretrain-graphs` @ `3ac3e4823e39d7ab2423a4364756037a0c6a7c88` (76 `.npz`) |
+| manifesto dos grafos | sha256 `429643222de2cf987a70f12e922a6223e30c8109da52c950cd6f29ba6491d3a9` |
+| dataset canonical | `Lumazini-Code/delta-supercon` @ `2b44316913d0ba900e04f0e073c0ce40979cad86` (824 `.parquet`) |
+| manifesto do canonical | sha256 `cd0afeb03fe6e6950ae8b4c6a974c1486cc0bb05796454eb1dd88913e692d365` |
+
+O manifesto é o sha256 de uma linha por arquivo, `<path> <size> <lfs_sha256>`,
+ordenada por path. Os shards regravados, com o sha256 que o Job lê:
+
+| shard | sha256 |
+|---|---|
+| `graphs-0019.npz` | `cb6fa2f95b5d853a30da50461c5bc6306cbd56d7fe1d4c2c3d7713dc6de66e04` |
+| `graphs-0020.npz` | `4d15d0e1a8fe61a327b48e75c1a6f6140e80be85f2e90c86b2070e3bff1ccf52` |
+| `graphs-0021.npz` | `1694d1dc71ef8f176867d3c3e7137810dfb0fdae504783a1a02233bb373b509c` |
+| `graphs-0022.npz` | `f11e99996d0b08b13f0c7f73c04942660f61e0ee150225e66d314f0f39ed1f56` |
+| `graphs-0023.npz` | `f5a5dd35364c39a5128118ca976042c3efd6387b5567590366cf530818390243` |
+| `graphs-0024.npz` | `1f1362a12acfe90fdf780a6822fa012e6977baa7b15e0bbde4a35c33dedad45f` |
+| `graphs-0025.npz` | `e772a91f321c2997e85029d0b110c52a31de7b7eec573f71625a7914e1bc493c` |
+| `graphs-0058.npz` | `2013464a12bc7950472bc8d69f044d011ee0dce6fbb7e02f68f94025b76eee08` |
+| `graphs-0059.npz` | `d3670f3fe1f316398de614cda746115a028a0314ec271b4e35a52d0bd986b15c` |
+| `graphs-0060.npz` | `a937dfae5b0b4fe41c4d56a97605b1e77b7d4773b9b7b0563e3a6a58011e1e27` |
+| `graphs-0061.npz` | `5ef561df49b34f9bb20ed4cd8618196a612de89330d6ac8257447579737e57f5` |
+| `graphs-0062.npz` | `0434f42b1f3b06d82cfa27f02d09acd89a6f33dd8e126e93cf07ec47848bf9f3` |
+| `graphs-0063.npz` | `af10989908a2487a91d33eb862ac79068478c5bbde0e380679785c542bf12e75` |
+| `graphs-0068.npz` | `3dbf9a8ad5add31528b3f7b0baa521e86f3a538dc455458903f10c5f67672001` |
+| `graphs-0072.npz` | `8d62f7e0562b0de0f0e31b5823a3578659c656dd3b7e2b2b8ce4fba96311518d` |
+| `graphs-0073.npz` | `07e4c206c6b67a33be41a2c68146bf5ac02e67d096275fc4dda0521af62758d0` |
+
+| shard do canonical | sha256 |
+|---|---|
+| `canonical/test/part-0114.parquet` | `b97089bc88f2e8082bd3c7b7acb2dd62d9bd72fbcb45582d33d9444f4118260c` |
+| `canonical/test/part-0117.parquet` | `22caaa8831bf1e578a6e0b052f1b184a3cf8ca419cbe81e0ebba63f4eaa4138c` |
+| `canonical/train/part-0115.parquet` | `f9a0345cc807af7dc9c847db2a9ad524f00b9f6a29dfce77f248ad2fb2b4067f` |
+| `canonical/train/part-0118.parquet` | `6c7b7b5012b286529697f81e4c400fcd26aed9e1d19d6e7f2db174afb978aa98` |
+| `canonical/val/part-0116.parquet` | `ec643d02e66725649d87d5d36cca0cf4d2ae05521fa1b067768387f92e4caf4d` |
+| `canonical/val/part-0119.parquet` | `0439194564c6b44e41502caf75184383d15a06e8b427205636ff080290b3af56` |
+
+**Estatísticas do z-score (medidas na segunda tentativa, só valores finitos):**
+`mu = [0.25, 0.379, -41.979, 1.382]`, `sd = [0.784, 0.607, 57.089, 4.829]`
+(tarefas na ordem `band_gap`, `e_above_hull`, `formation_energy`, `magmom`);
+n de treino por tarefa `[1.845.379, 2.017.447, 2.015.746, 1.709.928]`;
+47 shards com treino ou val (2.018.266 train · 252.368 val).
+
+**Épocas observadas até o fechamento deste registro** (MAE normalizado na val,
+baseline = prever a média do treino):
+
+| época | loss | score | band_gap | e_above_hull | formation_energy | magmom |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | −0,8404 | 0,5711 | 0,345 | 0,610 | 0,576 | 0,753 |
+| 1 | −1,0696 | 0,5207 | 0,526 | 0,586 | 0,673 | 0,297 |
+| 2 | −0,6453 | 0,4838 | 0,398 | 0,596 | 0,634 | 0,308 |
+| **baseline** | — | — | 0,525 | 0,682 | 0,601 | 0,440 |
+
+**Critério e hipótese não mudam.** H5, a métrica (MAE em `log(Tc)` por 5-fold
+CV nos 161 supercondutores do `Delta-Supercon-distilled`), o critério de
+sucesso (IC 95% do bootstrap pareado excluindo zero **e** sobrevivência ao nulo
+de permutação) e o split congelado são os mesmos do Anexo A. A segunda
+tentativa muda **só** a identidade dos arquivos (hashes acima) e o código dos
+guardrails; nenhum hiperparâmetro, seed, arquitetura ou alvo foi alterado em
+relação ao que o Anexo A declarou.
+
 
 ## Fontes
 
