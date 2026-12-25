@@ -543,6 +543,66 @@ n=161. O que resta é (a) mais rótulos de Tc com CIF (bloqueado pelo usuário) 
 onde há 23 mil linhas com λ e o sinal existe (Allen–Dynes corr +0,62 em λ>0,4).
 
 
+### Anexo A — alvo primário = propriedades físicas (2026-12-25)
+
+**Motivo.** O `ARCHITECTURE.md` §4 lista `log(Tc)` como alvo primário e as
+propriedades como auxiliares; o `PROJECT.md` §5–6 diz que o alvo do modo
+condição é o perfil físico. Com 161 Tc com CIF (e o usuário confirmou que não
+há mais CIF de supercondutores), o alvo primário passa a ser o perfil físico:
+`lambda`, `omega_log`, `DOS_EF`, `debye_T`, `phonon_freq`.
+
+**Dados (medidos no canonical, 4.102.672 linhas, 4.086.187 com CIF):**
+
+| propriedade | total | com CIF | % do canonical |
+|---|---:|---:|---:|
+| `lambda` | 23.122 | 22.763 | 0,56% |
+| `omega_log` | 32.617 | 32.274 | 0,80% |
+| `DOS_EF` | 39.828 | 39.828 | 0,97% |
+| `debye_T` | 16.003 | 15.966 | 0,39% |
+| `phonon_freq` | 24.122 | 24.122 | 0,59% |
+
+União com CIF e ≥1 propriedade física: **70.249 linhas** — 435× os 161 Tc com
+CIF. `scripts/analysis/measure_phys_targets.py`.
+
+**Sinal tabular (RF nas outras 11 propriedades, 5-fold):** `lambda` 81% do
+baseline, `omega_log` 79%, `DOS_EF` 67%, `debye_T` 50%.
+
+**Treino (CGCNN multi-tarefa, só estrutura).** `scripts/jobs/train_phys_props.py`
+(commit `b223845`), Job `6b2e96a51ba84414f2933fa1` (t4-medium, 829 s), 3-fold CV
+nos 70.249, 5 cabeças NLL heteroscedásticas mascaradas por tarefa, 12 épocas,
+early stopping em validação interna (20% do treino do fold), MAE por
+propriedade contra a média do treino do fold:
+
+| propriedade | MAE | baseline | % do baseline | n |
+|---|---:|---:|---:|---:|
+| `lambda` | 0,2731 | 0,3185 | **86%** | 22.763 |
+| `omega_log` | 65,51 | 107,52 | **61%** | 32.274 |
+| `DOS_EF` | 0,0175 | 0,0250 | **70%** | 39.828 |
+| `debye_T` | 84,52 | 185,49 | **46%** | 15.966 |
+| `phonon_freq` | 134,03 | 348,86 | **38%** | 24.122 |
+
+**Leitura.** As 5 propriedades batem o baseline com folga (38–86%). Comparado
+ao RF tabular (que usa as outras propriedades como feature), o CGCNN **só com
+estrutura** ganha em `omega_log` (61% vs 79%), `debye_T` (46% vs 50%) e empata
+em `DOS_EF` (70% vs 67%); perde em `lambda` (86% vs 81%). Ou seja: a estrutura
+carrega sinal de física que as outras propriedades tabulares não carregam — o
+oposto do que acontecia com Tc (onde nada batia o baseline).
+
+**Artefatos:** `Lumazini-Code/delta-supercon-phys-props` @ `f6ead4f1`
+(`phys_props.json`, `phys_props.pt`).
+
+**Nota de hardware.** O Job rodou em t4-medium (8 vCPU, 32 GB, 1 T4, US$ 0,60/h)
+por causa da construção dos grafos: 70.249 CIFs em `ProcessPoolExecutor` com 8
+workers levaram 358 s dos 829 s (43% do tempo) e o `t4-small` tem só 4 vCPU e
+16 GB. O treino em si usa CUDA (`device=cuda torch=2.16.0+cu132`, 11 s/época).
+
+**Próximo passo.** O perfil físico é o alvo que tem sinal; o passo natural é
+usar essas cabeças como pré-treino do encoder (em vez das 4 tarefas DFT) e
+depois testar se o encoder assim treinado melhora a previsão de Tc nos 161 —
+ou aceitar o perfil físico como saída final (pergunta inversa: dado Tc, que
+perfil físico?).
+
+
 ## Fontes
 
 - Pré-registro / registered reports — FORS Guide 09,
