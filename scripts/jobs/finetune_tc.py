@@ -226,6 +226,9 @@ def load_distilled(fs):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--atom-fea", type=int, default=64)
+    ap.add_argument("--n-conv", type=int, default=3)
+    ap.add_argument("--h-fea", type=int, default=128)
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--head-epochs", type=int, default=10,
                     help="epocas com as torres congeladas antes de descongelar")
@@ -333,10 +336,18 @@ def main():
                             torch.zeros(n_ns, len(TASKS), device=dev),
                             torch.zeros(n_te, len(TASKS), device=dev)], 0)
 
-        model = CGC().to(dev)
+        model = CGC(atom_fea_len=args.atom_fea, n_conv=args.n_conv,
+                    h_fea_len=args.h_fea).to(dev)
         if state is not None:
-            r = model.load_state_dict(state, strict=False)
-            log.info("load_state_dict missing=%s", r.missing_keys[:3])
+            # so carrega o que tem a mesma forma: encoder maior nao herda os
+            # pesos do pretreino de 64/3/128 (formas diferentes)
+            own = model.state_dict()
+            compat = {k: v for k, v in state.items()
+                      if k in own and own[k].shape == v.shape}
+            skipped = [k for k in state if k not in compat]
+            model.load_state_dict(compat, strict=False)
+            log.info("pesos herdados=%d/%d (ignorados: %s)", len(compat),
+                     len(state), skipped[:4])
         with torch.no_grad():
             model.tc_head.weight.zero_()
             model.tc_head.bias.zero_()
@@ -478,6 +489,8 @@ def main():
     tag += "_unfrozen" if args.unfreeze else "_head"
     if args.no_censored:
         tag += "_nocens"
+    if (args.atom_fea, args.n_conv, args.h_fea) != (64, 3, 128):
+        tag += "_a%d_c%d_h%d" % (args.atom_fea, args.n_conv, args.h_fea)
     api.upload_file(path_or_fileobj=args.stats,
                     path_in_repo="finetune_tc%s.json" % tag,
                     repo_id=REPO_OUT, repo_type="dataset",
