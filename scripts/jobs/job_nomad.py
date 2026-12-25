@@ -334,6 +334,13 @@ def main():
                     st = json.load(open(cp))
                     page_after = st.get("page_after")
                     win = int(st.get("win", 0))
+                    # cursor sem page_after e com janelas gravadas = bucket
+                    # completo. Sem esta guarda o laco recomecaria do inicio
+                    # e regravaria as mesmas janelas (dados duplicados).
+                    if page_after is None and win > 0:
+                        log.info("sec=%s bucket=%s ja completo (win=%d), pulando",
+                                 sec, bucket, win)
+                        continue
                     log.info("retomando sec=%s bucket=%s win=%d cursor=%s",
                              sec, bucket, win, str(page_after)[:16])
                 except Exception as e:
