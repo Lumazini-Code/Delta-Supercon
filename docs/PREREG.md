@@ -664,6 +664,46 @@ Tc via Allen–Dynes. O caminho que resta é usar o perfil físico previsto como
 hipótese para DFT (o uso do `PROJECT.md` §6), não como preditor de Tc.
 
 
+### Passo 4 do PROJECT §9 — torre 2 sozinha (2026-12-25)
+
+**Pergunta do PROJECT §9.4:** um MLP sobre os escalares físicos (sem
+composição) já supera o baseline só-composição? Se não, o problema é o
+descritor, não a arquitetura.
+
+**Execução.** `scripts/analysis/tower2_alone.py` + `scripts/analysis/mlp_sweep.py`,
+5-fold CV nos 161 supercondutores do `Delta-Supercon-distilled` (KFold shuffle
+seed 42), MAE em `log(Tc)`, baseline = média do treino do fold (0,9976).
+
+| modelo | features | MAE | vs baseline |
+|---|---|---:|---|
+| baseline (média) | — | 0,9976 | — |
+| só-composição (RF, 118 frações) | composição | 0,9904 ± 0,0748 | ~0 |
+| **torre 2 sozinha (MLP 64-32)** | 12 escalares | 1,5401 ± 0,5751 | **pior** |
+| MLP 32-16 l2=1e-1 | 12 escalares | 1,3435 ± 0,2459 | pior |
+| MLP 16 l2=1,0 | 12 escalares | 1,2801 ± 0,3818 | pior |
+| **controle RF 12 escalares** | 12 escalares | **0,8934 ± 0,0883** | **−10%** |
+
+**Leitura.** O MLP falha em todas as 6 configurações testadas (1,28–1,95),
+enquanto o RF nos **mesmos** 12 escalares dá 0,8934. Ou seja: o descritor tem
+sinal (o RF o extrai), o MLP é que não funciona com n=128 de treino por fold —
+é overfitting, não falta de informação. A resposta ao §9.4 é: **sim, a torre 2
+sozinha supera o baseline só-composição (0,893 vs 0,990), mas com um modelo
+tabular (RF), não com MLP** — a arquitetura de rede não se paga neste tamanho.
+
+**Pré-requisitos do PREREG §7 fechados neste passo:**
+
+- **Split congelado**: `data/processed/split.json` com 1.088 `material_id → split`
+  (seed 42, do canonical).
+- **MAPE em `log(Tc)` do baseline só-composição**: MAE 0,9904 (o gate só tinha
+  MAE em K).
+- **Baseline maioria-por-família para alta-Tc**: **não é calculável** no
+  distilled — há **1 positivo** (Tc ≥ 77 K) em 161 supercondutores (só o
+  hidreto). A acurácia de 0,9875 é só prever tudo zero. O número de 155
+  positivos do PREREG §4 é do dataset antigo de 18.470 linhas e não vale mais.
+  A métrica secundária de alta-Tc precisa ser redefinida (ou medida no
+  canonical, onde há 17.868 supercondutores com Tc>0).
+
+
 ## Fontes
 
 - Pré-registro / registered reports — FORS Guide 09,

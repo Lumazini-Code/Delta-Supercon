@@ -11,6 +11,8 @@ data/processed/*
 !data/processed/audit.json
 !data/processed/README.md
 !data/processed/sample.jsonl
+# Split congelado (PREREG 7): evidencia, nao derivado
+!data/processed/split.json
 
 # Área de trabalho local do pipeline (partes e caches; o dataset vive no Hub)
 data/hub/
