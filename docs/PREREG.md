@@ -499,6 +499,50 @@ com Tc>0, só 4.730 com CIF); (c) encoder de estrutura maior (MACE-MP-0
 congelado já testado: 0,932 vs 0,893 das 12 propriedades).
 
 
+### Anexo A — encoder maior não resolve (2026-12-25)
+
+**Motivo.** Depois do empate da fase 2, o candidato seguinte era capacidade do
+encoder. O usuário confirmou que **não há mais CIF de supercondutores** além
+dos 161 do `Delta-Supercon-distilled` (17.868 supercondutores com Tc>0 no
+canonical, só 4.730 com CIF, e o distilled é o recorte com as 12 propriedades
+completas), então o eixo "mais dados de Tc" está fechado.
+
+**Protocolo.** Mesmo do fine-tune da fase 2: 5-fold CV nos 161, MAE em
+`log(Tc)`, baseline = média do treino do fold, early stopping em validação
+interna (20% do treino do fold), bootstrap pareado 10.000 seed 42, sem censura
+(a censura prejudicou na fase 2), do zero (encoder maior não herda os pesos do
+pré-treino de 64/3/128 — formas diferentes; o `load_state_dict` carrega só
+chaves de forma compatível e loga quantas herdou). `scripts/jobs/finetune_tc.py`
+commit `1c64dde`, args `--atom-fea/--n-conv/--h-fea`.
+
+| encoder (atom/conv/h) | parâmetros | MAE | baseline | IC95 (MAE − base) |
+|---|---:|---:|---:|---|
+| 64 / 3 / 128 | ~0,1 M | 0,9815 | 1,0028 | [−0,0512, 0,0045] |
+| 128 / 4 / 256 | ~0,4 M | 0,9848 | 1,0028 | [−0,0481, 0,0171] |
+| 256 / 6 / 512 | ~1,6 M | 0,9871 | 1,0028 | [−0,0422, 0,0137] |
+
+**Controle de épocas** (200 épocas, patience 30, mesmo protocolo): 64/3/128
+0,9823; 256/6/512 0,9825 — idêntico. Não é falta de épocas.
+
+**Leitura.** A capacidade do encoder não move o MAE: 0,9815 → 0,9848 → 0,9871
+(o maior é levemente pior, dentro do ruído) e nenhum IC 95% exclui zero. Com
+n=161 supercondutores (125 de treino por fold) o gargalo é o número de rótulos
+de Tc, não a largura da rede — coerente com a curva de aprendizado que platôa
+em n≈60 e com a sonda das representações congeladas (correlação máx. 0,21).
+
+**Artefatos:** `Lumazini-Code/delta-supercon-finetune-tc` @ `1ac23fcb`
+(`finetune_tc_scratch_unfrozen_nocens_a128_c4_h256.{json,pt}`,
+`..._a256_c6_h512.{json,pt}`); Jobs `6b2e81e01ba84414f2930cf7` e
+`6b2e81e0b24e6835cb689149` (t4-small, ~1 min cada).
+
+**Consequência para o plano.** Os três eixos testados — mais propriedades
+(12 props: 0,893), encoder de estrutura maior (0,98), pré-treino multi-tarefa
+(0,994) — empatam ou perdem para o baseline de prever a média em `log(Tc)` com
+n=161. O que resta é (a) mais rótulos de Tc com CIF (bloqueado pelo usuário) ou
+(b) mudar o alvo: prever propriedades físicas (λ, ω_log, DOS_EF) em vez de Tc,
+onde há 23 mil linhas com λ e o sinal existe (Allen–Dynes corr +0,62 em λ>0,4).
+
+
 ## Fontes
 
 - Pré-registro / registered reports — FORS Guide 09,
