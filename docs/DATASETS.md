@@ -772,6 +772,124 @@ Kaggle (treino GNN / two-tower)
 - Sem crédito (conta free), Jobs não rodam; a ingestão pode ser feita no
   Kaggle ou localmente, e o Hub continua servindo de armazenamento e consulta.
 
+## 7. NOMAD — avaliação de ingest (2026-12-25)
+
+**Acesso.** API v1 em `https://nomad-lab.eu/prod/v1/api/v1`, autenticada por
+Bearer token (PAT da conta). Endpoints úteis: `POST /entries/query` (busca,
+agregações, `required`), `POST /apps/search-quantities` (lista as quantidades
+indexadas), `GET /openapi.json` (schema).
+
+**Tamanho.** **19.448.150 entradas**; 9.421.223 com estrutura
+(`structures.structure_original.cell_volume > 0`); 14.121.675 com
+`geometry_optimization`. Programas: VASP 14,77 M · Gaussian 2,21 M · FHI-aims
+1,39 M · Quantum Espresso 134 k · Octopus 108 k · ORCA 99 k. XC dominante:
+PBE (13,6 M).
+
+### 7.1 Propriedades que o NOMAD tem e nós NÃO temos
+
+| propriedade (NOMAD) | entradas | o que é |
+|---|---:|---|
+| `electronic.dos_electronic_new` | 6.011.754 | DOS eletrônico (versão nova) |
+| `electronic.dos_electronic` | 4.331.310 | DOS eletrônico (versão antiga) |
+| `electronic.band_gap.value` | 6.308.310 | gap de banda |
+| `electronic.band_structure_electronic` | 461.783 | estrutura de bandas |
+| `electronic.dos_electronic.energy_fermi` | 590.631 | energia de Fermi |
+| `electronic.dos_electronic.band_gap.energy_highest_occupied` | 644.074 | VBM |
+| `electronic.dos_electronic.band_gap.energy_lowest_unoccupied` | 651.129 | CBM |
+| `geometry_optimization.final_energy_difference` | 1.309.389 | ΔE da otimização |
+| `geometry_optimization.final_force_maximum` | 1.208.374 | força máx. final |
+| `structures.structure_conventional.wyckoff_sets` | 1.605.672 | sítios de Wyckoff |
+| `electronic.density_charge` | 10.832 | densidade de carga |
+| `structural.radial_distribution_function` | 5.020 | RDF |
+| `dynamical.mean_squared_displacement` | 3.044 | MSD (difusão) |
+| `electronic.band_structure_electronic.energy_fermi` | 10.969 | E_F da banda |
+| `electronic.greens_functions_electronic` | 127 | funções de Green |
+| `optoelectronic.solar_cell.*` | 43.108 | célula solar (eficiência, Voc, FF) |
+| `vibrational.dos_phonon` | 1.285 | DOS de fônons |
+| `vibrational.band_structure_phonon` | 1.227 | banda de fônons |
+| `vibrational.heat_capacity_constant_volume` | 1.274 | C_v |
+| `vibrational.energy_free_helmholtz` | 1.274 | F de Helmholtz |
+| `mechanical.bulk_modulus.value` | 120 | bulk modulus |
+| `mechanical.shear_modulus.value` | 117 | shear modulus |
+| `mechanical.energy_volume_curve` | 5 | curva E(V) |
+| `catalytic.*` | 11–30 | catálise (taxa, área) |
+| `spectroscopic.spectra` | 2.284 | espectros |
+
+**O que NÃO existe no NOMAD:** nenhuma quantidade de supercondutividade —
+`superconductivity`, `tc`, `critical_temperature` não são doc quantities
+(`search-quantities` com `supercond`/`critical` devolve 0). Também não há
+`debye_temperature`, `lambda` (acoplamento elétron-fônon) nem `omega_log`.
+
+### 7.2 O que o NOMAD tem que nós já temos (para comparar volume)
+
+| propriedade | NOMAD | nosso canonical |
+|---|---:|---:|
+| `band_gap` | 6.308.310 | 3.350.456 |
+| `DOS_EF` (DOS no E_F) | 6.011.754 (DOS completo) | 39.828 |
+| `bulk_modulus` | 120 | 24.677 |
+| `shear_modulus` | 117 | 24.677 |
+| `phonon_freq` | 1.285 (DOS) | 24.122 |
+| `debye_T` | 0 | 16.003 |
+| `lambda` | 0 | 23.122 |
+| `omega_log` | 0 | 32.617 |
+| `Tc_K` | 0 | 17.868 |
+
+### 7.3 Sobreposição com o nosso canonical
+
+- **161 de 161 supercondutores** do `Delta-Supercon-distilled` têm a fórmula
+  presente no NOMAD (convenção alfabética: `BaO3Ti`, não `BaTiO3`).
+- Amostra de 60 fórmulas do canonical: **19 (32%)** presentes.
+- Ou seja: o NOMAD é majoritariamente **outro conjunto** (VASP/Gaussian de
+  literatura), com sobreposição parcial.
+
+### 7.4 Armadilhas da API (medidas)
+
+- **Convenção de fórmula**: `chemical_formula_reduced` é alfabética
+  (`BaO3Ti`, `ClNa`, `B2Mg`). Buscar `BaTiO3`/`NaCl`/`MgB2` devolve 0.
+- **`nested` quebra o servidor**: qualquer query com `nested`/`prefix` dá
+  `500 RecursionError` (bug do NOMAD).
+- **AND entre seções aninhadas falha silenciosamente**:
+  `band_gap.value:gt` + `structures.structure_original.cell_volume:gt` devolve
+  **3** (deveria ser ~6 M). O mesmo com `dos_electronic_new` + `structure_original`
+  = 0. A combinação confiável é via `available_properties` (lista de strings).
+- **`available_properties` é a chave para contar**: `dos_electronic_new` +
+  `geometry_optimization` = 3.790.445; `band_gap` + `geometry_optimization` =
+  491.273; `band_gap` + `structure_original` = 643.826.
+- **`required` não valida nomes** (aceita qualquer string); a validação está no
+  `query` (422 "is not a doc quantity").
+- **Operadores**: `:gt`, `:lt`, `:gte`, `:lte`, `:any`, `:all` funcionam como
+  sufixo; `$exists`/`exists` não existem. `optimade_filter` funciona
+  (`nelements >= 2` → 18,3 M).
+- **Agregações** funcionam: `aggregations.terms.quantity` com `size`.
+
+### 7.5 Avaliação do ingest
+
+**O que valeria a pena:**
+
+1. **`band_gap` + `DOS` (6,3 M e 6,0 M)** — é o que temos em 3,35 M e 39,8 k.
+   O DOS completo (não só o valor em E_F) é uma feature nova: daria a forma da
+   curva, não um escalar.
+2. **`energy_fermi` (590 k)** e **VBM/CBM (644 k/651 k)** — não temos.
+3. **`band_structure_electronic` (461 k)** — estrutura de bandas, não temos.
+4. **`wyckoff_sets` (1,6 M)** — sítios de Wyckoff, não temos.
+5. **`final_energy_difference` / `final_force_maximum` (1,3 M/1,2 M)** —
+   qualidade da otimização, não temos.
+6. **`radial_distribution_function` (5 k)**, **`mean_squared_displacement`
+   (3 k)**, **`density_charge` (10,8 k)** — features de estrutura.
+
+**O que NÃO vale:**
+
+- **Tc / supercondutividade**: não existe. O NOMAD não resolve o gargalo
+  central (161 Tc com CIF).
+- **λ, ω_log, debye_T**: não existem.
+- **fônons/elásticos**: 1.285 e 120 entradas — menos que o nosso (24 k e 24 k).
+
+**Custo/benefício.** O ganho real é em `band_gap`/DOS (volume 2× e DOS
+completo) e em features de estrutura que não temos (Wyckoff, RDF, MSD, E_F,
+VBM/CBM, estrutura de bandas). O ingest é viável: API paginada, agregações
+para contagem, `required` para projetar colunas. O risco é o mesmo de sempre:
+a convenção de fórmula e o AND quebrado exigem cuidado na query.
+
 ## Fontes
 
 - SuperCon (NIMS) — https://doi.org/10.48505/nims.3739
