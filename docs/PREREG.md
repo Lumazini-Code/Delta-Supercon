@@ -704,6 +704,54 @@ tabular (RF), não com MLP** — a arquitetura de rede não se paga neste tamanh
   canonical, onde há 17.868 supercondutores com Tc>0).
 
 
+### Perfil físico como saída final — teste decisivo (2026-12-25)
+
+**Motivo.** O teste anterior (B) deu MAE pior que o baseline e correlação 0,298,
+mas só olhava MAE. Um perfil físico pode ser útil como **ranking** (ordenar
+candidatos) mesmo com MAE ruim. Aqui: Spearman por propriedade, distribuição
+prevista vs verdadeira, e Allen–Dynes no subconjunto de **mesma fonte** (23 de
+161), que remove o mismatch de proveniência (λ scquest + ω_log jarvis).
+
+**Execução.** `scripts/analysis/test_profile_final.py`, previsões
+out-of-sample do `phys_encoder.pt` (treinado em 70.088 linhas, os 161
+excluídos).
+
+| propriedade | MAE | baseline | % | Spearman | mediana prevista | mediana real |
+|---|---:|---:|---:|---:|---:|---:|
+| `debye_T` | 77,41 | 181,17 | **43%** | **0,874** | 329,4 | 294,6 |
+| `phonon_freq` | 127,72 | 233,90 | **55%** | **0,859** | 343,2 | 278,5 |
+| `DOS_EF` | 0,0312 | 0,0388 | **80%** | 0,595 | 0,031 | 0,031 |
+| `omega_log` | 94,86 | 114,05 | **83%** | 0,424 | 170,6 | 165,0 |
+| `lambda` | 0,3491 | 0,3213 | 109% | 0,192 | 0,494 | 0,544 |
+
+**Allen–Dynes com λ e ω_log previstos vs verdadeiros:**
+
+| entrada | subconjunto | MAE | baseline | corr | n |
+|---|---|---:|---:|---:|---:|
+| previsto | todos | 1,5072 | 0,9880 | 0,298 | 161 |
+| previsto | mesma fonte | 0,9664 | 0,7045 | **0,441** | 23 |
+| verdadeiro | todos | 3,3396 | 0,9880 | 0,038 | 161 |
+| verdadeiro | mesma fonte | 3,2102 | 0,7045 | −0,052 | 23 |
+
+**Leitura.** O perfil físico previsto **ordena bem** (Spearman 0,874 em
+`debye_T`, 0,859 em `phonon_freq`, 0,595 em `DOS_EF`) e as medianas previstas
+batem as reais — o encoder aprendeu a distribuição. Mas **não converte em Tc**:
+`lambda` é a única propriedade sem sinal (Spearman 0,192, MAE 109% do baseline)
+e é justamente a que domina Allen–Dynes (`exp(−1,04(1+λ)/(λ−μ*(1+0,62λ)))`).
+
+**Achado inesperado:** o Allen–Dynes com valores **previstos** (corr 0,441)
+funciona melhor que com os valores **verdadeiros** (corr −0,052) na mesma
+fonte. O previsto é suavizado e não carrega o ruído/mismatch do dado bruto —
+ou seja, o problema do Allen–Dynes nos 161 não é só o mismatch de fonte, é
+também o ruído do λ/ω_log medido.
+
+**Conclusão.** O perfil físico como saída final **não serve como preditor de
+Tc** (MAE pior que o baseline em todos os cortes), mas **serve como ranking de
+propriedades** (debye_T, phonon_freq, DOS_EF) — o uso do `PROJECT.md` §6
+("perfil esperado vira hipótese para DFT"). O gargalo é `lambda`: sem sinal
+previsto, não há Tc.
+
+
 ## Fontes
 
 - Pré-registro / registered reports — FORS Guide 09,
