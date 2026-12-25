@@ -132,9 +132,14 @@ SOURCE_PRIORITY = {
     # Cerqueira et al. (arXiv 2403.13496): 59 hidretos com lambda, omega_log e
     # E_hull calculados por DFPT. Sem Tc medido; e fonte de propriedade.
     "cerqueira_hydride": 23,
+    # NOMAD (nomad-lab.eu): DFT de literatura (VASP/Gaussian/FHI-aims) com
+    # band_gap, DOS, energia de Fermi, VBM/CBM, estrutura de bandas, Wyckoff.
+    # Entra depois das bases de DFT grandes: e compilacao de terceiros, sem
+    # Tc/lambda/omega_log. 19,4 M entradas, 6,3 M com band_gap.
+    "nomad": 24,
 }
 DEFAULT_PRIORITY = 99
-N_SOURCES = 24          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
+N_SOURCES = 25          # >= max(SOURCE_PRIORITY)+1, para o bitmask de fontes
 
 # Colunas lidas na passada 1: as propriedades + o que decide Tc e a fonte.
 # pressure_GPa entra aqui e e coalescida como Tc (max entre fontes): ela nao
