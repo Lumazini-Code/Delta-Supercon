@@ -12,18 +12,12 @@ O que o NOMAD tem que nos NAO temos (medido 2026-12-25, 19.448.150 entradas):
   electronic.dos_electronic            4.331.310  DOS eletronico (antiga)
   electronic.band_gap.value            6.308.310  gap de banda
   electronic.band_structure_electronic   461.783  estrutura de bandas
-  electronic.dos_electronic.energy_fermi 590.631  energia de Fermi
-  ...band_gap.energy_highest_occupied    644.074  VBM
-  ...band_gap.energy_lowest_unoccupied   651.129  CBM
   geometry_optimization.final_energy_difference 1.309.389
   geometry_optimization.final_force_maximum     1.208.374
-  structures.structure_conventional.wyckoff_sets 1.605.672
-  structural.radial_distribution_function          5.020
-  dynamical.mean_squared_displacement              3.044
-  electronic.density_charge                       10.832
-  vibrational.dos_phonon                           1.285
-  mechanical.bulk_modulus.value                      120
-  mechanical.shear_modulus.value                     117
+  structures.structure_original.n_sites 12.234.805
+  structures.structure_original.cell_volume 9.421.223
+  mechanical.bulk_modulus.value              120
+  mechanical.shear_modulus.value             117
 
 NAO existe no NOMAD: supercondutividade (Tc), lambda, omega_log, debye_T.
 O NOMAD nao resolve o gargalo central (161 Tc com CIF).
@@ -31,27 +25,31 @@ O NOMAD nao resolve o gargalo central (161 Tc com CIF).
 Armadilhas da API (medidas):
   - convencao de formula ALFABETICA (BaO3Ti, ClNa, B2Mg), nao Hill;
   - query com nested/prefix da 500 RecursionError (bug do NOMAD);
-  - AND entre secoes aninhadas falha em silencio (band_gap + structure_original
-    devolve 3 em vez de 6 M) -- usar available_properties para combinar;
+  - AND entre SECOES diferentes falha em silencio: band_gap + n_sites devolve
+    3 em vez de ~6 M. AND dentro da MESMA secao funciona (band_gap + dos_new
+    = 5,96 M). Por isso o ingest faz UMA PASSADA POR SECAO;
+  - /entries/query so devolve os VALORES das quantidades que estao na query;
   - required.include so aceita doc quantities e NAO traz secoes repeats=True
     (band_gap.value e uma delas) -- usar required.exclude;
   - required.exclude corta o payload de 33,5 KB para 8,7 KB por entrada;
-  - /entries/query so devolve os VALORES das quantidades que estao na query:
-    por isso o ingest faz UMA PASSADA POR PROPRIEDADE (a query e sobre a
-    quantidade, e o valor vem junto);
+  - quantidade inteira (n_sites) nao aceita gt com float (-1e30 da 400):
+    usar gt 0;
+  - energy_fermi NAO e searchable (0 resultados em search-quantities);
   - posicoes atomicas e lattice_vectors NAO sao searchable: so o archive tem
     (/entries/archive/query, ~2 MB por entrada, rate-limited a 1 conexao/5 s);
   - /entries/export esta quebrado (devolve 1 byte) e tem limite de 100k.
 
 Desenho do ingest:
-  Uma passada por propriedade (PASSES). Cada passada pagina /entries/query com
-  page_size 1000 e required.exclude, e grava parts/nomad/part-<prop>-sNN-XXXX.
-  Cada janela vira um commit no Hub; --skip-existing retoma.
-  A estrutura (posicoes atomicas) fica para uma fase 2 separada, via archive.
+  Uma passada por SECAO (PASSES). Cada passada pagina /entries/query com
+  page_size 1000 e required.exclude, agrega por formula (o canonical e uma
+  linha por formula: entre as entradas da mesma formula vence a de maior
+  contagem de propriedades preenchidas) e grava
+  parts/nomad/part-<secao>-sNN-XXXX.parquet. Cada janela vira um commit no Hub;
+  --skip-existing retoma.
 
 Uso (dentro do Job):
     python job_nomad.py --window 20000 --shard 0/4
-    python job_nomad.py --limit 2000 --props band_gap
+    python job_nomad.py --limit 2000 --sections electronic
 """
 from __future__ import annotations
 
@@ -77,17 +75,26 @@ REPO = "Lumazini-Code/delta-supercon"
 SOURCE = "nomad"
 EV_TO_J = 1.602176634e-19
 
-# propriedade -> quantidade de query (o valor so vem se a query for sobre ela)
+# secao -> {nome: (quantidade, tipo)}. O AND so funciona dentro da mesma secao.
 PASSES = {
-    "band_gap": "results.properties.electronic.band_gap.value",
-    "dos_electronic_new": "results.properties.electronic.dos_electronic_new.data.band_gap.value",
-    "dos_electronic": "results.properties.electronic.dos_electronic.band_gap.value",
-    "band_structure": "results.properties.electronic.band_structure_electronic.band_gap.value",
-    "final_energy_difference": "results.properties.geometry_optimization.final_energy_difference",
-    "final_force_maximum": "results.properties.geometry_optimization.final_force_maximum",
-    "bulk_modulus": "results.properties.mechanical.bulk_modulus.value",
-    "shear_modulus": "results.properties.mechanical.shear_modulus.value",
-    "n_sites": "results.properties.structures.structure_original.n_sites",
+    "electronic": {
+        "band_gap": ("results.properties.electronic.band_gap.value", "float"),
+        "dos_band_gap": ("results.properties.electronic.dos_electronic_new.data.band_gap.value", "float"),
+        "dos_band_gap_old": ("results.properties.electronic.dos_electronic.band_gap.value", "float"),
+        "band_structure_gap": ("results.properties.electronic.band_structure_electronic.band_gap.value", "float"),
+    },
+    "structure": {
+        "n_sites": ("results.properties.structures.structure_original.n_sites", "int"),
+        "cell_volume": ("results.properties.structures.structure_original.cell_volume", "float"),
+    },
+    "geometry": {
+        "final_energy_difference": ("results.properties.geometry_optimization.final_energy_difference", "float"),
+        "final_force_maximum": ("results.properties.geometry_optimization.final_force_maximum", "float"),
+    },
+    "mechanical": {
+        "bulk_modulus": ("results.properties.mechanical.bulk_modulus.value", "float"),
+        "shear_modulus": ("results.properties.mechanical.shear_modulus.value", "float"),
+    },
 }
 
 EXCLUDE = [
@@ -119,6 +126,27 @@ def _get(d, *keys, default=None):
         if cur is None:
             return default
     return cur
+
+
+def reduce_formula(formula):
+    """Formula do NOMAD (alfabetica: BaO3Ti) -> reduced_formula do pymatgen.
+
+    O canonical usa Composition(...).reduced_formula (BaTiO3, com parenteses
+    quando ha grupos). Sem converter, o merge nao casa as formulas.
+    """
+    if not isinstance(formula, str):
+        return None
+    f = formula.strip()
+    if not f:
+        return None
+    try:
+        from pymatgen.core import Composition
+        comp = Composition(f)
+        if not comp or any(a <= 0 for a in comp.values()):
+            return None
+        return comp.reduced_formula
+    except Exception:
+        return None
 
 
 def _mean_j(vals):
@@ -156,32 +184,23 @@ def parse_entry(e):
     so = st.get("structure_original", {}) or {}
     sym = mat.get("symmetry", {}) or {}
 
-    # band_gap: lista de {index, value} em J
     bg = _mean_j(el.get("band_gap"))
-    # DOS novo: dos_electronic_new[0].data[0].band_gap
     dos_bg = None
     dn = el.get("dos_electronic_new") or []
     if isinstance(dn, list) and dn:
         data = (dn[0] or {}).get("data") or []
         if data:
             dos_bg = _mean_j((data[0] or {}).get("band_gap"))
-    # DOS antigo
     dos_old = _mean_j((el.get("dos_electronic") or {}).get("band_gap")
                       if isinstance(el.get("dos_electronic"), dict) else None)
-    # estrutura de bandas
     bs = _mean_j((el.get("band_structure_electronic") or {}).get("band_gap")
                  if isinstance(el.get("band_structure_electronic"), dict) else None)
 
-    ef = None
-    de = el.get("dos_electronic")
-    if isinstance(de, dict):
-        ef = de.get("energy_fermi")
-    if ef is None:
-        ef = el.get("energy_fermi")
-
     return {
         "entry_id": e.get("entry_id"),
-        "formula_reduced": mat.get("chemical_formula_reduced") or "",
+        "formula_reduced": reduce_formula(
+            mat.get("chemical_formula_reduced")) or "",
+        "formula_nomad": mat.get("chemical_formula_reduced") or "",
         "formula_hill": mat.get("chemical_formula_hill") or "",
         "spacegroup": str(sym.get("space_group_number") or ""),
         "crystal_system": sym.get("crystal_system") or "",
@@ -197,7 +216,6 @@ def parse_entry(e):
         "dos_band_gap": dos_bg,
         "dos_band_gap_old": dos_old,
         "band_structure_gap": bs,
-        "energy_fermi": ef,
         "bulk_modulus": _get(mech, "bulk_modulus", "value"),
         "shear_modulus": _get(mech, "shear_modulus", "value"),
         "final_energy_difference": geo.get("final_energy_difference"),
@@ -211,13 +229,32 @@ def parse_entry(e):
     }
 
 
-def fetch_page(token, quantity, page_after=None, page_size=1000):
-    payload = {"query": {quantity: {"gt": -1e30}},
+def fetch_page(token, query, page_after=None, page_size=1000):
+    payload = {"query": query,
                "pagination": {"page_size": page_size},
                "required": {"exclude": EXCLUDE}}
     if page_after:
         payload["pagination"]["page_after_value"] = page_after
     return post("/entries/query", payload, token)
+
+
+def aggregate_by_formula(rows):
+    """Uma linha por formula: vence a entrada com mais propriedades preenchidas.
+
+    O canonical e uma linha por formula (o gate exige formula_duplicada = 0).
+    """
+    best = {}
+    for r in rows:
+        f = r.get("formula_reduced") or ""
+        if not f:
+            continue
+        n = sum(1 for k, v in r.items()
+                if v is not None and v != "" and not (isinstance(v, float)
+                                                      and np.isnan(v)))
+        cur = best.get(f)
+        if cur is None or n > cur[0]:
+            best[f] = (n, r)
+    return [v[1] for v in best.values()]
 
 
 def main():
@@ -226,7 +263,7 @@ def main():
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--page-size", type=int, default=1000)
-    ap.add_argument("--props", default="",
+    ap.add_argument("--sections", default="",
                     help="lista separada por virgula; vazio = todas")
     ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument("--repo", default=REPO)
@@ -241,11 +278,11 @@ def main():
         log.error("shard invalido %s", args.shard)
         return 2
 
-    props = ([p.strip() for p in args.props.split(",") if p.strip()]
-             if args.props else list(PASSES))
-    for p in props:
-        if p not in PASSES:
-            log.error("propriedade desconhecida: %s", p)
+    sections = ([s.strip() for s in args.sections.split(",") if s.strip()]
+                if args.sections else list(PASSES))
+    for s in sections:
+        if s not in PASSES:
+            log.error("secao desconhecida: %s", s)
             return 2
 
     from huggingface_hub import HfApi
@@ -258,11 +295,17 @@ def main():
         log.warning("list_repo_files falhou: %s", str(e)[:120])
 
     t0 = time.monotonic()
-    log.info("inicio nomad shard=%d/%d window=%d props=%s",
-             shard_i, shard_n, args.window, props)
+    log.info("inicio nomad shard=%d/%d window=%d sections=%s",
+             shard_i, shard_n, args.window, sections)
 
-    for prop in props:
-        quantity = PASSES[prop]
+    for sec in sections:
+        spec = PASSES[sec]
+        # query: OR dentro da mesma secao. O AND entre secoes falha em
+        # silencio (band_gap + n_sites = 3) e o AND das 4 quantidades da
+        # secao electronic da 0 (exige todas presentes). O OR da 6,72 M.
+        query = {"or": [{q: {"gt": 0 if typ == "int" else -1e30}}
+                        for name, (q, typ) in spec.items()]}
+
         buf, n_rows, win = [], 0, 0
         page_after, page_i, total = None, 0, None
 
@@ -270,31 +313,33 @@ def main():
             nonlocal buf, win
             if not buf:
                 return
-            name = "part-%s-s%02d-%04d.parquet" % (prop, shard_i, win)
+            agg = aggregate_by_formula(buf)
+            name = "part-%s-s%02d-%04d.parquet" % (sec, shard_i, win)
             path_in_repo = "parts/" + SOURCE + "/" + name
             if args.skip_existing and path_in_repo in have:
                 log.info("janela %s ja existe, pulando", name)
             else:
-                df = pd.DataFrame(buf)
+                df = pd.DataFrame(agg)
                 p = "/tmp/" + name
                 df.to_parquet(p, index=False, compression="zstd")
                 api.upload_file(path_or_fileobj=p, path_in_repo=path_in_repo,
                                 repo_id=args.repo, repo_type="dataset",
                                 commit_message="ingest nomad " + name)
-                log.info("parte %s linhas=%d enviada", name, len(df))
+                log.info("parte %s linhas=%d (de %d entradas) enviada",
+                         name, len(df), len(buf))
             buf = []
             win += 1
 
         while True:
             try:
-                d = fetch_page(token, quantity, page_after, args.page_size)
+                d = fetch_page(token, query, page_after, args.page_size)
             except urllib.error.HTTPError as e:
-                log.error("HTTP %s prop=%s pagina=%d: %s", e.code, prop,
+                log.error("HTTP %s sec=%s pagina=%d: %s", e.code, sec,
                           page_i, e.read().decode()[:200])
                 break
             if total is None:
                 total = d["pagination"]["total"]
-                log.info("prop=%s total=%d", prop, total)
+                log.info("sec=%s total=%d", sec, total)
             data = d.get("data") or []
             if not data:
                 break
@@ -309,14 +354,14 @@ def main():
             page_i += 1
             page_after = d["pagination"].get("next_page_after_value")
             if page_i % 10 == 0:
-                log.info("prop=%s pagina=%d linhas=%d janelas=%d %.0fs",
-                         prop, page_i, n_rows, win, time.monotonic() - t0)
+                log.info("sec=%s pagina=%d linhas=%d janelas=%d %.0fs",
+                         sec, page_i, n_rows, win, time.monotonic() - t0)
             if args.limit and n_rows >= args.limit:
                 break
             if not page_after:
                 break
         flush()
-        log.info("prop=%s concluida linhas=%d janelas=%d", prop, n_rows, win)
+        log.info("sec=%s concluida linhas=%d janelas=%d", sec, n_rows, win)
 
     log.info("concluido em %.0fs", time.monotonic() - t0)
 
