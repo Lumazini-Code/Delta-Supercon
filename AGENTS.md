@@ -913,3 +913,32 @@ scquest/jarvis 184, cerqueira 1.
 
 Consequencia: para a torre de fisica usar SO pares da mesma fonte e aplicar
 Allen-Dynes so dentro do dominio; fora dele, baseline de media.
+
+
+## Encoder congelado MACE-MP-0 no regime completo (2026-12-25)
+
+`scripts/analysis/mace_encoder.py`, HF Job `6b2dbfa6b24e6835cb663818` (t4-small,
+34 s). MACE-MP-0 small congelado, descritores invariantes com pooling por media
+(256 dims), 5-fold CV nos 161 sc do Delta-Supercon-distilled, alvo log(Tc), MAE
+em log Tc, baseline da media 0,998:
+
+- descritores MACE (256 dims): Ridge 1,078; **RF 0,932 +- 0,082**
+- 12 propriedades (12 dims): Ridge 1,058; **RF 0,893 +- 0,088**
+- descritores + props (268 dims): Ridge 1,048; RF 0,907 +- 0,080
+
+Ou seja: os descritores do MACE tem sinal (6,6% melhor que o baseline) mas NAO
+batem as 12 propriedades, e somados a elas o RF piora (0,907). O plato da curva
+nao era "falta de feature de estrutura": com n=161 e 256 dims sem ajuste o
+encoder congelado nao fecha a lacuna. Resultado em `analysis/mace_encoder_result.json`
+e `analysis/mace_desc.npy` no repo delta-supercon.
+
+Execucao: o **Kaggle bloqueou o DNS do kernel** (housekeeping: `pip` nao
+resolvia pypi.org mesmo com `enable_internet: true` no metadata; o kernel foi
+enviado e o log confirmou `Temporary failure in name resolution`). Rodamos em
+HF Job com GPU T4 (t4-small, US$ 0,40/h). Armadilha: `mace-torch` com
+atorch 2.16 quebra (`AttributeError: module 'torch.jit' has no attribute
+'script'`) -- fixar `torch==2.5.1`.
+
+LuH: override no merge (`Tc_OVERRIDE = {"LuH": 3.9}`, tc_flags =
+tc_override_manual) porque vinha com 294 K do supercon_mdr e lambda/omega_log
+do scquest preveem 3,9 K. Merge `6b2dbca1b24e6835cb662fda`.

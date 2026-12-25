@@ -288,6 +288,32 @@ que a física prevê) correlaciona mais que cada um sozinho.
 4. Para a torre de física: **usar só pares da mesma fonte** e Allen–Dynes só no
    domínio; fora dele o baseline de média é mais honesto.
 
+### 0.3.5 Encoder de estrutura congelado (MACE-MP-0) no regime completo (2026-12-25)
+
+`scripts/analysis/mace_encoder.py` (HF Job `6b2dbfa6b24e6835cb663818`, T4,
+34 s). MACE-MP-0 `small` congelado, descritores invariantes com pooling por
+média (256 dims), 5-fold CV nos 161 supercondutores do Delta-Supercon-distilled,
+alvo `log(Tc)`, MAE em log Tc; baseline da média = 0,998.
+
+| conjunto | dim | Ridge | RF |
+|---|---:|---:|---:|
+| descritores MACE | 256 | 1,078 ± 0,056 | 0,932 ± 0,082 |
+| 12 propriedades | 12 | 1,058 ± 0,191 | **0,893 ± 0,088** |
+| descritores + 12 props | 268 | 1,048 ± 0,072 | 0,907 ± 0,080 |
+
+**Leitura**: os descritores do MACE carregam sinal (0,932, 6,6% melhor que o
+baseline) mas não batem as 12 propriedades (0,893), e somados a elas o RF
+piora ligeiramente (0,907). Com n=161 e descritores 256-dim sem ajuste, o
+descritor aprendido não fecha a lacuna: o platô da curva (§0.3.2) não é
+"falta de feature de estrutura", é o limite do rótulo (Tc ruidoso, fonte
+mista, 161 pontos). Resultado salvo em `analysis/mace_encoder_result.json`
+e `analysis/mace_desc.npy` no repo do dataset.
+
+Nota de execução: o Kaggle bloqueou o DNS do kernel (`pip` não resolveu
+pypi.org, mesmo com `enable_internet: true`); o trabalho foi feito em HF Job
+com GPU T4 (`t4-small`, US$0,40/h). `mace-torch` + `torch>=2.16` quebra
+(`torch.jit.script` foi removido) — fixado `torch==2.5.1`.
+
 ### 0.4 Não processados
 
 **Estrutura + DFT (§1):**

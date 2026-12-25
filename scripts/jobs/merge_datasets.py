@@ -638,6 +638,20 @@ def consolidate(repo, holdout_family, seed, workers, full=False):
     df["label_state"] = np.where(
         tc.notna() & (tc > 0), "superconductor",
         np.where(L.notna() & (L > 0), "confirmed_non_sc", "unidentified"))
+    # Override manual de Tc: LuH vinha com 294 K do supercon_mdr (prioridade 12)
+    # mas lambda=0,53 e omega_log=250 do scquest (prioridade 20) preveem ~3,9 K
+    # por Allen-Dynes, e LuH nao tem Tc 294 K na literatura. Substitui pelo
+    # valor previsto e marca em tc_flags para nao se perder o rastro.
+    TLC_OVERRIDE = {"LuH": 3.9}
+    for formula, novo in TLC_OVERRIDE.items():
+        m = df["formula_reduced"].astype(str) == formula
+        if m.any():
+            log.warning("Tc override %s: %s -> %s", formula,
+                        df.loc[m, "Tc_K"].tolist(), novo)
+            df.loc[m, "Tc_K"] = novo
+            df.loc[m, "tc_flags"] = "tc_override_manual"
+    tc = df["Tc_K"]
+
     has_h = df["formula_reduced"].map(lambda f: "H" in formula_elements(str(f)))
     press = pd.to_numeric(df["pressure_GPa"], errors="coerce").fillna(0) > 0
     bad = (tc > 150) & ~has_h & ~press
