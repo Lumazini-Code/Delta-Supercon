@@ -13,6 +13,8 @@ data/processed/*
 !data/processed/sample.jsonl
 # Split congelado (PREREG 7): evidencia, nao derivado
 !data/processed/split.json
+# Distribuicao das colunas do canonical (evidencia, nao derivado)
+!data/processed/dist_canonical.json
 
 # Área de trabalho local do pipeline (partes e caches; o dataset vive no Hub)
 data/hub/
