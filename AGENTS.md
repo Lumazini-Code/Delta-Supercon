@@ -968,3 +968,33 @@ Armadilhas do pipeline: pymatgen novo usa `site.species.elements[0].Z` (nao
 `groupby.apply` (usar loop); `canonical/test` vem primeiro na ordem alfabetica
 (parar cedo deixa o piloto so com test); one-hot precisa N_ELEM=119 (Z ate 118);
 somar 12 vizinhos x 3 camadas amplifica a loss (usar media por grau).
+
+## GNoME grava Bandgap=inf: NaN no pretreino CGCNN (2026-12-25)
+
+O stable_materials_summary.csv do GNoME (bucket publico do Google) tem
+Bandgap = inf literal em **14.565 de 554.054 linhas** (materiais metalicos).
+O job_gnome.py passou o valor adiante e o finalize_part so filtra NaN, entao
+o inf chegou ao canonical (14.053 linhas, 13.998 de gnome, 54 de mp_train,
+1 de oqmd_toolkit, todas nos 6 ultimos shards part-0114..0119) e aos grafos
+do pretreino (9.278 celulas em 9 shards, m=1 porque inf == inf).
+
+Sintoma no Job 6b2e50321ba84414f29281ae (pretrain-scale-full): a primeira
+passada do z-score deu media treino=[inf, 0.379, -41.979, 1.382]; com
+mu_t[0]=inf o z-score vira nan, a loss heteroscedastica vira nan, os pesos
+viram nan no primeiro opt.step() e **loss, MAE, score e o baseline da tarefa
+0 saem todos nan** -- sem excecao, sem erro. As outras 3 tarefas estavam
+sadias (contaminadas pelos pesos).
+
+Corrigido em 2026-12-25:
+- **grafos** (delta-supercon-pretrain-graphs): 16 shards regravados com
+  y nao finito -> NaN e m -> 0 (9.278 celulas de band_gap + magmom/e_above_hull
+  em splits de val/test). Verificado: 0 inf, 0 m=1 nao finito nos 76 shards.
+- **canonical**: 6 shards regravados com band_gap inf -> NaN, bit de band_gap
+  limpo no missingness_mask, band_gap:<prio> removido do prop_sources e
+  quality_tier recalculado nas linhas afetadas. Verificado: 0 inf.
+- **guardrail** em pretrain_cgcnn_scale.py: Shard mascara alvo nao finito;
+  o z-score so usa finitos (loga quantos ignorou); aborta com ERROR se mu_t/sd_t
+  nao forem finitos; aborta se a loss nao for finita.
+
+Licao geral: np.isnan nao pega inf. Ao validar propriedade numerica de fonte
+externa, testar np.isfinite (o GNoME usa inf como "sem gap").
