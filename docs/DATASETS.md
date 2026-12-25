@@ -243,6 +243,51 @@ cima); **137 dos 161 têm par misto** (λ scquest + ω_log jarvis) e `omega_log`
 do JARVIS chega a **0,1 K**. É o mismatch de fonte que o PROJECT.md §7 mandava
 validar antes de concluir: o baseline Allen–Dynes é ruído, não sinal.
 
+### 0.3.4 Allen–Dynes por mesma fonte: o sinal existe no domínio físico (2026-12-25)
+
+Recorte por proveniência no canonical inteiro (não só os 1.088 destilados):
+`prop_sources` guarda a prioridade da fonte por propriedade. Linhas com
+`lambda` e `omega_log`: **23.096**; com Tc > 0 também: **432**.
+
+| grupo (λsrc / ωlogsrc) | n | MAE log Tc | baseline | corr |
+|---|---:|---:|---:|---:|
+| **mesma fonte (scquest/scquest)** | 244 | 1,864 | 0,952 | **+0,144** |
+| mista (scquest/jarvis_dft) | 184 | 3,563 | 1,065 | −0,007 |
+| cerqueira/cerqueira | 1 | 0,081 | — | — |
+
+O par misto tem correlação zero; o par de mesma fonte tem +0,144. Mas o MAE
+ainda é pior que o baseline porque McMillan diverge fora do domínio: das 239
+linhas, 45 têm λ < 0,25, onde λ − μ*(1+0,62λ) → 0 e exp(−92) dá pred ≈ 0
+(erro de log até −91). A mediana do erro é 0,089 (sem viés).
+
+**No domínio físico o Allen–Dynes funciona** (μ*=0,1):
+
+| filtro | n | MAE | baseline | corr |
+|---|---:|---:|---:|---:|
+| λ > 0,2 | 235 | 1,264 | 0,943 | +0,406 |
+| λ > 0,3 | 222 | 1,000 | 0,940 | +0,552 |
+| λ > 0,4 | **188** | **0,880** | 0,949 | **+0,624** |
+| λ > 0,5 | 148 | 0,902 | 1,004 | **+0,700** |
+
+Correlação por componente com λ>0,3: log λ → log Tc **+0,481**; log ω_log →
+log Tc **+0,386**; log(λ·ω_log) → log Tc **+0,664** — o produto (a combinação
+que a física prevê) correlaciona mais que cada um sozinho.
+
+**O que isso significa**:
+1. O sinal de física **existe** em λ e ω_log; o que falhava era fonte mista e
+   domínio, não a fórmula. O baseline Allen–Dynes (McMillan, μ*=0,1) só é
+   honesto para λ > 0,4 — e aí bate o baseline (MAE 0,880 vs 0,949).
+2. A **cobertura é mínima**: 244 linhas de fonte única em 4,1 M (todas
+   scquest), e nenhum Tc vem da mesma fonte que λ (Tc é de 3dsc_mp 330,
+   foundry 36, supercon_mdr 35, scdb 18). Não existe fonte com (λ, ω_log, Tc)
+   juntos em escala.
+3. Hidretos de mesma fonte (n=11): Allen–Dynes subestima — La(ScH12)2 Tc 298 →
+   pred 190; LaH18 271 → 189; AcH18 206 → 153. Mas LuH aparece com Tc 294 e
+   λ=0,53 · ω_log 250 → pred 3,9: dado suspeito do scquest (LuH não tem Tc
+   294 K). Checar o LuH na origem.
+4. Para a torre de física: **usar só pares da mesma fonte** e Allen–Dynes só no
+   domínio; fora dele o baseline de média é mais honesto.
+
 ### 0.4 Não processados
 
 **Estrutura + DFT (§1):**

@@ -882,3 +882,34 @@ Por isso o baseline Allen-Dynes e ruido: a formula junta lambda de uma fonte
 com omega_log de outra. E o mismatch que o `PROJECT` 7 mandava validar antes
 de concluir. Corolario: para a torre de fisica, usar so pares da MESMA fonte
 (ou normalizar por fonte) antes de dizer que a fisica nao tem sinal.
+
+## Allen-Dynes por mesma fonte: o sinal existe no dominio fisico (2026-12-25)
+
+Recorte por proveniencia no canonical inteiro (`prop_sources` tem
+`prop:prioridade`; 5=jarvis_dft, 20=scquest, 23=cerqueira). Linhas com lambda
+e omega_log: 23.096; com Tc>0: **432**. Grupos: scquest/scquest 244,
+scquest/jarvis 184, cerqueira 1.
+
+- Par **misto** (lambda scquest + omega_log jarvis): MAE log Tc 3,563, corr
+  **-0,007**. Par **mesma fonte** (scquest/scquest): MAE 1,864, corr **+0,144**,
+  baseline 0,952.
+- O MAE alto e **dominio**, nao formula: 45 de 239 tem lambda < 0,25, onde
+  lambda - mu*(1+0,62lambda) -> 0 e exp(-92) da pred ~ 0 (erro de log -91).
+  Mediana do erro 0,089. `all\_dynes\_same\_source.py`, `all_dynes_diag.py`,
+  `all_dynes_domain.py`.
+- **No dominio fisico o Allen-Dynes bate o baseline**: lambda>0,2 MAE 1,264
+  corr +0,406; >0,3 MAE 1,000 corr +0,552; **>0,4 MAE 0,880 (baseline 0,949)
+  corr +0,624**; >0,5 corr +0,700. Varredura de mu*: 0,05 da MAE 1,311 corr
+  +0,245; 0,10 da 1,864; 0,20 da 6,583 (pior).
+- Correlacao por componente (lambda>0,3): log lambda +0,481, log omega_log
+  +0,386, **log(lambda*omega_log) +0,664** — o produto que a fisica preve carrega
+  mais sinal que cada um.
+- **Nenhum Tc vem da mesma fonte que lambda** (0 de 432): Tc e de 3dsc_mp 330,
+  supercon_mdr 35, foundry 36, scdb 18. Nao existe fonte com (lambda, omega_log,
+  Tc) juntos em escala.
+- Hidretos mesma-fonte (n=11): Allen-Dynes subestima (La(ScH12)2 298 -> 190,
+  LaH18 271 -> 189, AcH18 206 -> 153). **LuH** aparece com Tc 294 e lambda 0,53
+  omega_log 250 -> pred 3,9: dado suspeito do scquest, checar na origem.
+
+Consequencia: para a torre de fisica usar SO pares da mesma fonte e aplicar
+Allen-Dynes so dentro do dominio; fora dele, baseline de media.
