@@ -321,6 +321,23 @@ def main():
             query = build_query(sec, bucket)
             buf, n_rows, win = [], 0, 0
             page_after, page_i, total = None, 0, None
+            cursor_path = "parts/" + SOURCE + "/cursor-%s-%s.json" % (sec, bucket)
+
+            # retomada: o cursor (page_after_value) e gravado a cada janela.
+            # Sem isso, um Job que bate o timeout recomeca do inicio e o
+            # --skip-existing so pula os arquivos, nao o download.
+            if args.skip_existing and cursor_path in have:
+                try:
+                    from huggingface_hub import hf_hub_download
+                    cp = hf_hub_download(args.repo, cursor_path,
+                                         repo_type="dataset")
+                    st = json.load(open(cp))
+                    page_after = st.get("page_after")
+                    win = int(st.get("win", 0))
+                    log.info("retomando sec=%s bucket=%s win=%d cursor=%s",
+                             sec, bucket, win, str(page_after)[:16])
+                except Exception as e:
+                    log.warning("cursor ilegivel: %s", str(e)[:120])
 
             def flush():
                 nonlocal buf, win
@@ -342,6 +359,17 @@ def main():
                              name, len(df), len(buf))
                 buf = []
                 win += 1
+                # grava o cursor junto com a janela (mesmo commit logico)
+                try:
+                    cp = "/tmp/cursor-%s-%s.json" % (sec, bucket)
+                    json.dump({"page_after": page_after, "win": win},
+                              open(cp, "w"))
+                    api.upload_file(path_or_fileobj=cp,
+                                    path_in_repo=cursor_path,
+                                    repo_id=args.repo, repo_type="dataset",
+                                    commit_message="cursor nomad %s %s" % (sec, bucket))
+                except Exception as e:
+                    log.warning("cursor nao gravado: %s", str(e)[:120])
 
             while True:
                 try:
@@ -356,6 +384,8 @@ def main():
                 data = d.get("data") or []
                 if not data:
                     break
+                # o cursor gravado no flush tem de ser o da PROXIMA pagina
+                page_after = d["pagination"].get("next_page_after_value")
                 for e in data:
                     buf.append(parse_entry(e))
                     n_rows += 1
@@ -364,7 +394,6 @@ def main():
                         if args.limit and n_rows >= args.limit:
                             break
                 page_i += 1
-                page_after = d["pagination"].get("next_page_after_value")
                 if page_i % 10 == 0:
                     log.info("sec=%s bucket=%s pagina=%d linhas=%d janelas=%d %.0fs",
                              sec, bucket, page_i, n_rows, win,
