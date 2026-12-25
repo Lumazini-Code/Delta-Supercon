@@ -207,6 +207,76 @@ quê, e se o resultado foi afetado.
 - Hardware: Kaggle (GPU/TPU) para treino; local para auditoria.
 - Logs: JSON Lines em `logs/` com heartbeat e contadores (regra do AGENTS.md).
 
+
+## 11. Anexo A — pré-treino multi-tarefa nos rótulos DFT (2026-12-25)
+
+**Motivo.** As medições do regime completo (`docs/DATASETS.md` §0.3.2–0.3.5)
+mostraram que o gargalo não é feature de estrutura nem volume de linhas de Tc:
+a curva de aprendizado platôa em n≈60 supercondutores (MAE RF 0,857 vs baseline
+0,998, depois estaciona); o MACE-MP-0 congelado não bate as 12 propriedades
+(MAE 0,932 vs 0,893) e somado piora (0,907); composição não acrescenta nada
+(0,990); Allen–Dynes só funciona no domínio λ>0,4 e com par de mesma fonte
+(n=188). O que existe em volume são rótulos DFT: **3,7 M linhas com CIF e ≥1
+tarefa**. Géron, *Hands-On ML* cap. 11 ("Pretraining on an Auxiliary Task") e
+o SPMat (`ARCHITECTURE.md` §1: pré-treino supervisionado supera SSL em todas as
+propriedades) apontam pré-treinar nesse volume e transferir.
+
+**H5 (hipótese deste anexo).** Um CGCNN pré-treinado multi-tarefa nos rótulos
+DFT tem MAE menor em `log(Tc)` (5-fold CV nos 161 supercondutores do
+`Delta-Supercon-distilled`) que o mesmo CGCNN **do zero**, mesma arquitetura,
+mesmas épocas.
+
+**Dados (medidos em 2026-12-25, canonical do merge `6b2dbca1`, 4.102.672
+linhas, 4.086.187 com CIF):**
+
+| tarefa auxiliar | linhas com valor | dentro do CIF |
+|---|---:|---:|
+| `e_above_hull` | 3.712.087 | 3.712.087 |
+| `formation_energy` | 3.709.902 | 3.709.902 |
+| `band_gap` | 3.364.509 | 3.364.509 |
+| `magmom` | 3.008.393 | 3.008.393 |
+| `debye_T` | 16.003 | 15.966 |
+
+Subconjunto de pré-treino: **3.713.400 linhas com CIF e ≥1 tarefa** (train
+2.018.269 · val 252.368 · test 1.442.763); 2.991.303 têm as 4 tarefas
+principais, 354.003 três, 352.262 duas, 15.820 cinco. Famílias: other 2.007.763,
+heavy_fermion 1.190.499, oxide 278.145, hydride 168.576, carbon 27.513,
+cuprate 18.591, ferrite 8.730, chevrel 7.461, organic 6.122. Destes, 4.589 são
+supercondutores.
+
+**Split:** o `split` do canonical, congelado (mesmos `material_id`). Nenhuma
+linha muda de lado.
+
+**Proibido na entrada (herdado do §3):** `Tc_K`, `label_state`, qualquer
+consequência da supercondução, composição como feature explícita e
+`missingness_mask`.
+
+**Arquitetura.** CGCNN do zero: `atom_fea_len=64`, `n_conv=3`,
+`h_fea_len=128` (~1–2 M parâmetros). Cabeças: `band_gap`, `e_above_hull`,
+`formation_energy`, `magmom`; `debye_T` opcional (n=15.966). Cada cabeça com
+**NLL gaussiana heteroscedástica** (prevê μ e log σ), piso em σ = 1e-3 e
+clipping log σ ∈ [−6, 3]. Pesos entre tarefas por incerteza (Kendall & Gal:
+Σ (1/2σ²)L + log σ). Loss **mascarada por tarefa**: só treina onde há valor
+real; nunca imputar (§2.1 do PROJECT).
+
+**Métricas do pré-treino:** MAE por tarefa no val, contra o benchmark de prever
+a média do treino de cada tarefa.
+
+**Fine-tune (fase 2):** cabeça de Tc em `log(Tc)`, loss censurada para
+`confirmed_non_sc` (`−log Φ((log L − μ)/σ)`, L por amostra) e `unidentified`
+fora da loss. Avaliação primária: MAE em `log(Tc)` por 5-fold CV nos 161
+supercondutores do `Delta-Supercon-distilled`; secundária: teste com CIF do
+canonical.
+
+**Critério de sucesso (declarado antes):** H5 confirmada só se o IC 95% do
+bootstrap pareado (10.000 reamostragens, seed 42) da diferença de MAE excluir
+zero **e** o ganho sobreviver ao nulo de permutação (rótulos embaralhados → o
+MAE tem de voltar ao baseline). Se o IC incluir zero, o resultado é empate.
+
+**Hardware e escopo.** Kaggle T4 (kernel) se tiver internet; senão HF Jobs
+`t4-small` (US$ 0,40/h); local (CPU) só com subamostra. Piloto de **50 mil
+estruturas** para validar o pipeline antes da escala total.
+
 ## Fontes
 
 - Pré-registro / registered reports — FORS Guide 09,
