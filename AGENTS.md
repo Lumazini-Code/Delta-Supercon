@@ -998,3 +998,25 @@ Corrigido em 2026-12-25:
 
 Licao geral: np.isnan nao pega inf. Ao validar propriedade numerica de fonte
 externa, testar np.isfinite (o GNoME usa inf como "sem gap").
+
+## Pretreino CGCNN: dois bugs seguintes ao inf do GNoME (2026-12-25)
+
+Depois de anular o inf, o guardrail expos dois bugs que estavam escondidos:
+
+1. **nan * 0 = nan na loss mascarada.** Com y=NaN nas linhas mascaradas,
+   `(nll * msk).sum()` dava nan e a loss abortava no primeiro batch
+   (Job 6b2e68991ba84414f292cfb9). Corrigido em `hetero_nll`: o alvo nao
+   finito e neutralizado com `torch.where(isfinite, tgt, 0)` ANTES de
+   multiplicar pela mascara.
+2. **No isolado (grau 0) divide por zero.** O shard graphs-0062 tem 25 nos
+   de grau 0 (12 estruturas com atomo isolado); `new / deg_node` dava inf e a
+   loss virava nan no step 200 (Job 6b2e69b61ba84414f292d247). Corrigido em
+   `CGC.forward`: `deg_node.unsqueeze(1).clamp_min(1.0)`, igual ao pooling.
+
+Job que roda: 6b2e6c4c1ba84414f292d947 (t4-medium, 30 epocas, patience 3).
+Epoca 0: loss=-0.8404 score=0.5711 maes=[0.345, 0.61, 0.576, 0.753]
+bases=[0.525, 0.682, 0.601, 0.44] (419 s).
+
+Licao: o guardrail de loss nao finita e o que transforma "nan silencioso" em
+erro localizavel (epoca, shard, step) -- sem ele o treino seguiria com pesos
+nan ate o fim.
