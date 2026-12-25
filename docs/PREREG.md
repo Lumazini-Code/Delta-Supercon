@@ -603,6 +603,67 @@ ou aceitar o perfil físico como saída final (pergunta inversa: dado Tc, que
 perfil físico?).
 
 
+### Anexo A — 5 cabeças como pré-treino e o perfil físico como saída (2026-12-25)
+
+**Motivo.** Depois de o alvo primário passar a ser o perfil físico (seção
+anterior), dois testes: (A) usar as 5 cabeças físicas como pré-treino do
+encoder e depois fine-tune de Tc nos 161; (B) usar o perfil físico como saída
+final — prever λ e ω_log da estrutura e passar por Allen–Dynes → Tc.
+
+**Sem vazamento.** O pré-treino **exclui os 161 supercondutores** do distilled
+(eles têm λ/ω_log e estão no canonical): 70.249 → 70.088 linhas. Assim o teste
+B é out-of-sample e o A usa um encoder que nunca viu aquelas estruturas.
+
+**Execução.** `scripts/jobs/test_phys_encoder.py` (commit `df9d3d4`), Job
+`6b2ea261b24e6835cb690772` (t4-small, 4 workers, 670 s). Pré-treino: 12 épocas,
+val_score 0,3351 (melhor época 11), `mu=[0.61, 230.9, 0.029, 374.1, 572.7]`,
+`sd=[0.683, 147.8, 0.039, 315.8, 529.9]`.
+
+**Teste A — 5 cabeças como pré-treino → Tc (5-fold CV nos 161, early stopping
+em val interna, baseline = média do treino do fold):**
+
+| encoder | MAE | baseline | IC95 (MAE − base) | veredito |
+|---|---:|---:|---|---|
+| 5 cabeças físicas | 0,9901 | 1,0028 | [−0,0424, 0,0242] | empate |
+| 4 tarefas DFT (fase 2) | 0,9943 | 1,0028 | [−0,0194, 0,0010] | empate |
+| do zero | 0,9822 | 1,0028 | [−0,0467, 0,0071] | empate |
+
+**Teste B — perfil físico como saída final (Allen–Dynes, μ*=0,1):**
+
+| medida | valor | baseline | veredito |
+|---|---:|---:|---|
+| λ previsto (MAE) | 0,3491 | 0,3213 | **pior** que a média |
+| ω_log previsto (MAE) | 94,86 | 114,05 | melhor (−17%) |
+| Tc via Allen–Dynes (ω_log em K) | 1,5072 | 0,9880 | **pior** (corr 0,298) |
+| Tc via Allen–Dynes (ω_log em cm⁻¹) | 1,4105 | 0,9880 | **pior** (corr 0,298) |
+
+**Leitura.** Nenhum dos dois caminhos fecha.
+
+- **A**: o pré-treino nas 5 propriedades físicas empata com o das 4 tarefas DFT
+  e com o do zero (0,9901 vs 0,9943 vs 0,9822, todos com IC incluindo zero).
+  Trocar o alvo do pré-treino não muda a transferência para Tc.
+- **B**: o perfil físico como saída final falha por três motivos somados:
+  (1) o λ previsto nos 161 é **pior que a média** (0,349 vs 0,321) — o encoder
+  treinado em 70 mil linhas não generaliza para a distribuição dos 161
+  supercondutores (λ mediana 0,544 contra 0,61 do conjunto); (2) o ω_log dos
+  161 vem 138/161 do JARVIS (proxy Γ-only, enviesado para cima — o mismatch de
+  fonte já documentado); (3) Allen–Dynes amplifica o erro exponencialmente
+  (`exp(−1,04(1+λ)/(λ−μ*(1+0,62λ)))`). A correlação de 0,298 é o único sinal
+  positivo, e é fraco.
+
+**Artefatos:** `Lumazini-Code/delta-supercon-phys-encoder` @ `5f0b7cf1`
+(`phys_encoder.json`, `phys_encoder.pt`).
+
+**Conclusão do Anexo A.** Com os dados que existem, nenhum dos eixos testados
+bate o baseline de prever a média em `log(Tc)` com n=161: 12 propriedades
+(0,893), MACE-MP-0 congelado (0,932), encoder maior (0,98), pré-treino DFT
+(0,994), pré-treino físico (0,990), do zero (0,982). O que **tem** sinal é o
+perfil físico como alvo (λ 86%, ω_log 61%, DOS_EF 70%, debye_T 46%,
+phonon_freq 38% do baseline, com 70 mil linhas) — mas ele não se converte em
+Tc via Allen–Dynes. O caminho que resta é usar o perfil físico previsto como
+hipótese para DFT (o uso do `PROJECT.md` §6), não como preditor de Tc.
+
+
 ## Fontes
 
 - Pré-registro / registered reports — FORS Guide 09,
