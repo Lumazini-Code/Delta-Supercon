@@ -282,6 +282,9 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--page-size", type=int, default=1000)
     ap.add_argument("--skip-existing", action="store_true")
+    ap.add_argument("--commit-every", type=int, default=8,
+                    help="janelas acumuladas por commit (o Hub limita a 256 "
+                         "commits/hora por repo; 12 Jobs no mesmo repo)")
     ap.add_argument("--repo", default=REPO)
     args = ap.parse_args()
 
@@ -346,7 +349,51 @@ def main():
                 except Exception as e:
                     log.warning("cursor ilegivel: %s", str(e)[:120])
 
-            def flush():
+            pending = []   # (path_in_repo, local_path, n_linhas)
+
+            def commit_pending():
+                """Um commit por lote de janelas (parquets + cursor juntos).
+
+                O Hub limita a 256 commits/hora por repositorio e sao 12 Jobs
+                no mesmo repo: 2 commits por janela (parquet + cursor) estoura
+                em minutos (429). Aqui as janelas acumulam em --commit-every e
+                vao num create_commit so, com o cursor no mesmo commit
+                (atomico: se o commit falha, nada fica pela metade).
+                """
+                nonlocal pending
+                if not pending:
+                    return
+                from huggingface_hub import CommitOperationAdd
+                ops = [CommitOperationAdd(path_in_repo=rp, path_or_fileobj=lp)
+                       for rp, lp, _ in pending]
+                cp = "/tmp/cursor-%s-%s.json" % (sec, bucket)
+                json.dump({"page_after": page_after, "win": win}, open(cp, "w"))
+                ops.append(CommitOperationAdd(path_in_repo=cursor_path,
+                                              path_or_fileobj=cp))
+                for attempt in range(1, 6):
+                    try:
+                        api.create_commit(
+                            repo_id=args.repo, repo_type="dataset",
+                            operations=ops,
+                            commit_message="ingest nomad %s %s (%d janelas)"
+                                           % (sec, bucket, len(pending)))
+                        break
+                    except Exception as e:
+                        msg = str(e)[:200]
+                        log.warning("commit falhou tentativa=%d err=%s",
+                                    attempt, msg)
+                        if "429" in msg or "rate limit" in msg.lower():
+                            time.sleep(300 * attempt)
+                        else:
+                            time.sleep(10 * attempt)
+                        if attempt == 5:
+                            raise
+                log.info("commit %s %s: %d janelas, %d linhas",
+                         sec, bucket, len(pending),
+                         sum(n for _, _, n in pending))
+                pending = []
+
+            def flush(force=False):
                 nonlocal buf, win
                 if not buf:
                     return
@@ -359,24 +406,13 @@ def main():
                     df = pd.DataFrame(agg)
                     p = "/tmp/" + name
                     df.to_parquet(p, index=False, compression="zstd")
-                    api.upload_file(path_or_fileobj=p, path_in_repo=path_in_repo,
-                                    repo_id=args.repo, repo_type="dataset",
-                                    commit_message="ingest nomad " + name)
-                    log.info("parte %s linhas=%d (de %d entradas) enviada",
+                    pending.append((path_in_repo, p, len(df)))
+                    log.info("janela %s linhas=%d (de %d entradas) acumulada",
                              name, len(df), len(buf))
                 buf = []
                 win += 1
-                # grava o cursor junto com a janela (mesmo commit logico)
-                try:
-                    cp = "/tmp/cursor-%s-%s.json" % (sec, bucket)
-                    json.dump({"page_after": page_after, "win": win},
-                              open(cp, "w"))
-                    api.upload_file(path_or_fileobj=cp,
-                                    path_in_repo=cursor_path,
-                                    repo_id=args.repo, repo_type="dataset",
-                                    commit_message="cursor nomad %s %s" % (sec, bucket))
-                except Exception as e:
-                    log.warning("cursor nao gravado: %s", str(e)[:120])
+                if force or len(pending) >= args.commit_every:
+                    commit_pending()
 
             while True:
                 try:
@@ -409,7 +445,7 @@ def main():
                     break
                 if not page_after:
                     break
-            flush()
+            flush(force=True)
             log.info("sec=%s bucket=%s concluida linhas=%d janelas=%d",
                      sec, bucket, n_rows, win)
 
