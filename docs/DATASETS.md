@@ -861,6 +861,31 @@ PBE (13,6 M).
   sufixo; `$exists`/`exists` não existem. `optimade_filter` funciona
   (`nelements >= 2` → 18,3 M).
 - **Agregações** funcionam: `aggregations.terms.quantity` com `size`.
+- **AND entre seções DIFERENTES falha em silêncio** (confirmado no teste de
+  2026-12-25): `band_gap.value:gt` + `structures.structure_original.n_sites:gt`
+  devolve **3** (deveria ser ~6 M). **AND dentro da MESMA seção funciona**
+  (`band_gap` + `dos_electronic_new` = 5.964.524). O AND das 4 quantidades da
+  seção `electronic` dá **0** (exige todas presentes) — usar **OR** dentro da
+  seção: `{"or": [...]}` dá 6.725.460.
+- **Quantidade inteira não aceita `gt` com float**: `n_sites: {"gt": -1e30}`
+  dá 400; usar `{"gt": 0}`.
+- **`energy_fermi` não é searchable** (0 resultados em `search-quantities`) —
+  não dá para fazer passada por ele.
+- **`/entries/query` só devolve o VALOR das quantidades que estão na query**:
+  uma passada por seção traz só a seção consultada (a passada de `band_gap`
+  traz `electronic` mas não `structures`). Por isso o ingest faz uma passada
+  por seção e agrega por fórmula.
+- **Posições atômicas e `lattice_vectors` não são searchable**: só o archive
+  tem (`/entries/archive/query`, ~2 MB por entrada, **rate-limited a 1 conexão
+  a cada 5 s**). A célula vem por `results.material.topology[0].cell`
+  (a, b, c em m; ângulos em rad).
+- **`/entries/export` está quebrado** (devolve 1 byte) e tem limite de 100k.
+- **`required.include` não traz seções `repeats=True`** (`band_gap.value` é uma)
+  — usar `required.exclude`, que corta o payload de 33,5 KB para 8,7 KB por
+  entrada (o peso morto é `quantities` 15,6 KB + `files` 4,5 KB).
+- **A fórmula do NOMAD é alfabética** (`BaIr2Tc`) e o canonical usa
+  `reduced_formula` do pymatgen (`BaTcIr2`): sem converter, o merge não casa.
+- **`/entries/query` aceita `page_size` até 10000** (testado).
 
 ### 7.5 Avaliação do ingest
 
