@@ -282,9 +282,12 @@ que a física prevê) correlaciona mais que cada um sozinho.
    foundry 36, supercon_mdr 35, scdb 18). Não existe fonte com (λ, ω_log, Tc)
    juntos em escala.
 3. Hidretos de mesma fonte (n=11): Allen–Dynes subestima — La(ScH12)2 Tc 298 →
-   pred 190; LaH18 271 → 189; AcH18 206 → 153. Mas LuH aparece com Tc 294 e
-   λ=0,53 · ω_log 250 → pred 3,9: dado suspeito do scquest (LuH não tem Tc
-   294 K). Checar o LuH na origem.
+   pred 190; LaH18 271 → 189; AcH18 206 → 153. LuH vinha com Tc 294 K do
+   `supercon_mdr` (prioridade 12) e λ=0,53 · ω_log 250 do scquest: Allen–Dynes
+   prevê 3,9 K e LuH não tem Tc 294 K na literatura. **Tc substituído por
+   3,9 K** no merge (`Tc_OVERRIDE = {"LuH": 3.9}`, `tc_flags =
+   tc_override_manual`) — commit `f7ff252`, merge `6b2dbca1`; conferido de volta
+   do Hub (1 linha, Tc 3,9).
 4. Para a torre de física: **usar só pares da mesma fonte** e Allen–Dynes só no
    domínio; fora dele o baseline de média é mais honesto.
 
