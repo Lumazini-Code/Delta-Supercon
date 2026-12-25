@@ -74,6 +74,9 @@ def hetero_nll(pred, tgt, msk):
     mu = pred[:, :, 0]
     ls = pred[:, :, 1].clamp(-6.0, 3.0)
     sig = torch.exp(ls).clamp_min(1e-3)
+    # Alvo mascarado pode ser NaN (ausente) ou inf: nan * 0 = nan, entao o
+    # valor e neutralizado ANTES de multiplicar pela mascara.
+    tgt = torch.where(torch.isfinite(tgt), tgt, torch.zeros_like(tgt))
     nll = (tgt - mu) ** 2 / (2 * sig ** 2) + ls
     return (nll * msk).sum() / msk.sum().clamp_min(1.0)
 
