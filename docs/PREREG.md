@@ -443,6 +443,62 @@ relação ao que o Anexo A declarou.
 estes pesos, conforme o Anexo A.
 
 
+### Anexo A — resultado da fase 2: fine-tune da cabeça de Tc (2026-12-25)
+
+**Protocolo executado.** `scripts/jobs/finetune_tc.py` (commit `6b8716d`), 5-fold
+CV nos 161 supercondutores do `Delta-Supercon-distilled` (KFold shuffle, seed
+42), MAE em `log(Tc)` desnormalizado, baseline = prever a média do treino do
+fold. Early stopping em **validação interna** (20% do treino do fold, seed
+42+fold) — o fold de teste só é tocado no fim, com os pesos da melhor época de
+val. Bootstrap pareado 10.000 reamostragens, seed 42. Torres congeladas nas 10
+primeiras épocas, depois descongeladas com lr 1e-4 e as 4 losses da fase 1 com
+peso 0,1. Grafo construído do CIF do próprio distilled (cutoff 8 Å, grau máx
+12, igual ao `pretrain_graphs.py`).
+
+**Sonda das representações congeladas** (`scripts/analysis/probe_pretrained_tc.py`):
+Ridge nas 128 dims do pooling (fc1) do modelo pré-treinado dá MAE 1,014 contra
+baseline 0,998; correlação máxima de uma dim com `log(Tc)` = 0,21. As
+representações do pré-treino **não têm sinal de Tc** — a cabeça sozinha não tem
+o que aprender, por isso o descongelamento é obrigatório.
+
+**Resultado (4 braços, Jobs `6b2e7c80`, `6b2e7c81`, `6b2e7c81`, `6b2e7c82`;
+artefatos em `Lumazini-Code/delta-supercon-finetune-tc` @ `333a62e2`):**
+
+| braço | MAE | baseline | IC95 (MAE − base) | veredito |
+|---|---:|---:|---|---|
+| pré-treinado + censurado | 1,0504 | 1,0028 | [−0,0040, 0,1032] | pior (inclui zero) |
+| pré-treinado, sem censura | 0,9943 | 1,0028 | [−0,0194, 0,0010] | empate (inclui zero) |
+| do zero, sem censura | 0,9822 | 1,0028 | [−0,0467, 0,0071] | empate (inclui zero) |
+| nulo (rótulos embaralhados) | 1,0097 | 0,9981 | [−0,0060, 0,0389] | empate (inclui zero) |
+
+**H5 não confirmada.** Nenhum braço tem o IC 95% da diferença excluindo zero;
+pelo critério declarado antes, o resultado é **empate**. O pré-treinado (0,9943)
+não bate o mesmo CGCNN do zero (0,9822) — o ganho do pré-treino não se
+transferiu para Tc neste regime (n=161, 5-fold).
+
+**Achado metodológico (importante para a próxima tentativa).** A primeira
+versão do script escolhia a época pelo próprio fold de teste: com isso o nulo
+de permutação também "batia" o baseline (0,979 vs 0,993) e o pré-treinado
+parecia ganhar (0,973 vs 0,998, IC [−0,040, −0,010]). Era seleção em dados de
+teste (AIMA 19.4.1). Com validação interna o efeito desaparece. **Toda
+avaliação de época tem de usar val interna, nunca o fold de teste.**
+
+**Achado sobre a censura.** A loss censurada (`−log Φ((log L − μ)/σ)`) puxa as
+previsões para baixo e, com 125 `confirmed_non_sc` contra 125 sc no treino de
+cada fold, o modelo escolhe a época 0 (prever a média) em todos os folds: MAE
+1,0504. Sem a censura o treino aprende (épocas 3–18) e o MAE cai para 0,9943.
+Ou seja, a censura como implementada **prejudica** neste regime; a hipótese de
+que ela ajuda precisa ser testada com mais `confirmed_non_sc` (o canonical tem
+2.855) ou com peso menor.
+
+**Próximo passo.** O gargalo continua sendo n (161 sc) e a falta de sinal de Tc
+nas representações do pré-treino. Candidatos: (a) pré-treino com mais épocas
+(o de escala parou na época 2 por early stopping com score 0,4838 — não
+convergiu); (b) fine-tune com mais sc (o canonical tem 17.868 supercondutores
+com Tc>0, só 4.730 com CIF); (c) encoder de estrutura maior (MACE-MP-0
+congelado já testado: 0,932 vs 0,893 das 12 propriedades).
+
+
 ## Fontes
 
 - Pré-registro / registered reports — FORS Guide 09,
