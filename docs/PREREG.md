@@ -277,6 +277,30 @@ MAE tem de voltar ao baseline). Se o IC incluir zero, o resultado é empate.
 `t4-small` (US$ 0,40/h); local (CPU) só com subamostra. Piloto de **50 mil
 estruturas** para validar o pipeline antes da escala total.
 
+
+### Anexo A — resultado do piloto (2026-12-25)
+
+Piloto de 50.001 estruturas (16.667 por split), CGCNN enxuto (atom 64, 3
+conv, 128), 4 cabeças NLL heteroscedásticas, 5 épocas, T4 (`t4-small`, HF Job
+`6b2dda2fb24e6835cb668444`, 225 s). Alvos z-score por tarefa; MAE na val,
+desnormalizada, contra o baseline de prever a média do treino:
+
+| época | train_loss | band_gap | e_above_hull | formation_energy | magmom |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 0,3654 | 0,2675 | 0,4901 | 32,22 | 1,509 |
+| 1 | 0,0450 | 0,2542 | 0,4828 | 31,62 | 1,599 |
+| 2 | −0,0241 | 0,2658 | 0,4713 | 30,72 | 1,790 |
+| 3 | −0,0581 | 0,2624 | 0,5470 | 29,07 | 1,634 |
+| 4 | −0,0912 | 0,2822 | 0,3829 | 30,15 | 1,562 |
+| **baseline** | — | 0,3178 | 0,5054 | 33,37 | 1,811 |
+
+**Leitura**: o pipeline funciona e as 4 tarefas batem o baseline em 5 épocas
+(band_gap −11%, e_above_hull −24% no melhor epoch, formation_energy −13%,
+magmom −14%). A variância entre épocas é grande (e_above_hull oscila 0,38–0,55;
+magmom 1,51–1,79) — sinal de que o modelo ainda não convergiu e que a seleção
+de época precisa de early stopping pela val, não da última época. Próximo passo:
+escala total (3,7 M) com early stopping e depois o fine-tune da cabeça de Tc.
+
 ## Fontes
 
 - Pré-registro / registered reports — FORS Guide 09,

@@ -942,3 +942,29 @@ atorch 2.16 quebra (`AttributeError: module 'torch.jit' has no attribute
 LuH: override no merge (`Tc_OVERRIDE = {"LuH": 3.9}`, tc_flags =
 tc_override_manual) porque vinha com 294 K do supercon_mdr e lambda/omega_log
 do scquest preveem 3,9 K. Merge `6b2dbca1b24e6835cb662fda`.
+
+## Pretreino multi-tarefa CGCNN: piloto 50k (2026-12-25)
+
+`scripts/jobs/pretrain_cgcnn.py` (HF Job `6b2dda2fb24e6835cb668444`, t4-small,
+225 s, 5 epocas): piloto de 50k (16.667 por split) do canonical, CGCNN enxuto
+(atom 64, 3 conv, 128), 4 cabecas NLL heteroscedasticas, alvos z-score por
+tarefa, MAE na val desnormalizada vs baseline da media:
+
+| epoca | band_gap | e_above_hull | formation_energy | magmom |
+|---:|---:|---:|---:|---:|
+| 0 | 0,2675 | 0,4901 | 32,22 | 1,509 |
+| 1 | 0,2542 | 0,4828 | 31,62 | 1,599 |
+| 2 | 0,2658 | 0,4713 | 30,72 | 1,790 |
+| 3 | 0,2624 | 0,5470 | 29,07 | 1,634 |
+| 4 | 0,2822 | 0,3829 | 30,15 | 1,562 |
+| baseline | 0,3178 | 0,5054 | 33,37 | 1,811 |
+
+As 4 tarefas batem o baseline (-11% band_gap, -24% e_above_hull, -13%
+formation_energy, -14% magmom), mas a variancia entre epocas e grande -> falta
+early stopping pela val. Proximo: escala total 3,7M + fine-tune da cabeca de Tc.
+
+Armadilhas do pipeline: pymatgen novo usa `site.species.elements[0].Z` (nao
+`specie`, e nao tem `Structure.to(fmt="ase")`); pandas 2.3 perde a coluna no
+`groupby.apply` (usar loop); `canonical/test` vem primeiro na ordem alfabetica
+(parar cedo deixa o piloto so com test); one-hot precisa N_ELEM=119 (Z ate 118);
+somar 12 vizinhos x 3 camadas amplifica a loss (usar media por grau).
