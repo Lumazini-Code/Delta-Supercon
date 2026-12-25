@@ -62,7 +62,9 @@ class CGC(nn.Module):
             gate = torch.sigmoid(zz) * zz
             new = atom_fea.clone()
             new.index_add_(0, src, gate)
-            atom_fea = F.softplus(new / deg_node.unsqueeze(1))
+            # No isolado (grau 0) existe nos grafos (25 nos no shard 62):
+            # dividir por 0 da inf e a loss vira nan. Clamp como no pooling.
+            atom_fea = F.softplus(new / deg_node.unsqueeze(1).clamp_min(1.0))
         pooled = torch.zeros(n, atom_fea.shape[1], device=atom_fea.device)
         pooled.index_add_(0, batch, atom_fea)
         pooled = pooled / deg_struct.unsqueeze(1).clamp_min(1.0)
