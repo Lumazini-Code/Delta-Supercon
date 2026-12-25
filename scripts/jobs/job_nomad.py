@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pandas", "pyarrow", "huggingface_hub", "numpy"]
+# dependencies = ["pandas", "pyarrow", "huggingface_hub", "numpy", "pymatgen"]
 # ///
 """Ingere o NOMAD (nomad-lab.eu) no dataset canonico.
 
@@ -8,11 +8,11 @@ Fonte: API v1 em https://nomad-lab.eu/prod/v1/api/v1, autenticada por Bearer
 token (PAT da conta, lido de NOMAD_TOKEN).
 
 O que o NOMAD tem que nos NAO temos (medido 2026-12-25, 19.448.150 entradas):
+  electronic.band_gap.value            6.308.310  gap de banda
   electronic.dos_electronic_new        6.011.754  DOS eletronico (versao nova)
   electronic.dos_electronic            4.331.310  DOS eletronico (antiga)
-  electronic.band_gap.value            6.308.310  gap de banda
   electronic.band_structure_electronic   461.783  estrutura de bandas
-  geometry_optimization.final_energy_difference 1.309.389
+  geometry_optimization.final_energy_difference 9.306.437
   geometry_optimization.final_force_maximum     1.208.374
   structures.structure_original.n_sites 12.234.805
   structures.structure_original.cell_volume 9.421.223
@@ -23,33 +23,36 @@ NAO existe no NOMAD: supercondutividade (Tc), lambda, omega_log, debye_T.
 O NOMAD nao resolve o gargalo central (161 Tc com CIF).
 
 Armadilhas da API (medidas):
-  - convencao de formula ALFABETICA (BaO3Ti, ClNa, B2Mg), nao Hill;
+  - convencao de formula ALFABETICA (BaO3Ti, ClNa, B2Mg), nao Hill; o canonical
+    usa reduced_formula do pymatgen (BaTiO3) -- reduce_formula() converte;
   - query com nested/prefix da 500 RecursionError (bug do NOMAD);
-  - AND entre SECOES diferentes falha em silencio: band_gap + n_sites devolve
-    3 em vez de ~6 M. AND dentro da MESMA secao funciona (band_gap + dos_new
-    = 5,96 M). Por isso o ingest faz UMA PASSADA POR SECAO;
-  - /entries/query so devolve os VALORES das quantidades que estao na query;
+  - AND entre secoes falha em silencio para a secao structures
+    (band_gap + n_sites = 3 em vez de ~6 M), mas FUNCIONA para
+    results.material.symmetry.crystal_system / elements / n_elements /
+    program_name. Por isso a particao usa crystal_system;
+  - /entries/query so devolve os VALORES das quantidades que estao na query:
+    uma passada por secao;
   - required.include so aceita doc quantities e NAO traz secoes repeats=True
-    (band_gap.value e uma delas) -- usar required.exclude;
-  - required.exclude corta o payload de 33,5 KB para 8,7 KB por entrada;
-  - quantidade inteira (n_sites) nao aceita gt com float (-1e30 da 400):
-    usar gt 0;
-  - energy_fermi NAO e searchable (0 resultados em search-quantities);
-  - posicoes atomicas e lattice_vectors NAO sao searchable: so o archive tem
-    (/entries/archive/query, ~2 MB por entrada, rate-limited a 1 conexao/5 s);
-  - /entries/export esta quebrado (devolve 1 byte) e tem limite de 100k.
+    (band_gap.value e uma delas) -- usar required.exclude (33,5 KB -> 8,7 KB);
+  - quantidade inteira (n_sites) nao aceita gt com float (-1e30 da 400): gt 0;
+  - energy_fermi NAO e searchable; posicoes atomicas e lattice_vectors NAO sao
+    searchable (so o archive, 2 MB/entrada, rate-limited 1 req/5 s);
+  - paginacao por page e limitada a 10.000 entradas -- usar page_after_value;
+  - /entries/export esta quebrado (devolve 1 byte) e tem limite de 100k;
+  - cardinality nao e implementado (500 NotImplementedError);
+  - 32 threads simultaneas dao 503; 8-16 threads sustentam ~300 entradas/s.
 
 Desenho do ingest:
-  Uma passada por SECAO (PASSES). Cada passada pagina /entries/query com
-  page_size 1000 e required.exclude, agrega por formula (o canonical e uma
-  linha por formula: entre as entradas da mesma formula vence a de maior
-  contagem de propriedades preenchidas) e grava
-  parts/nomad/part-<secao>-sNN-XXXX.parquet. Cada janela vira um commit no Hub;
-  --skip-existing retoma.
+  Particao por crystal_system (7 valores + bucket sem sistema) x secao. Cada
+  particao pagina /entries/query com page_size 1000, required.exclude e
+  page_after_value, agrega por formula (o canonical e uma linha por formula:
+  vence a entrada com mais propriedades preenchidas) e grava
+  parts/nomad/part-<secao>-<bucket>-s00-XXXX.parquet. Cada janela vira um
+  commit no Hub; --skip-existing retoma.
 
 Uso (dentro do Job):
-    python job_nomad.py --window 20000 --shard 0/4
-    python job_nomad.py --limit 2000 --sections electronic
+    python job_nomad.py --window 20000 --bucket tetragonal --sections electronic
+    python job_nomad.py --window 20000 --bucket all --sections all
 """
 from __future__ import annotations
 
@@ -97,6 +100,11 @@ PASSES = {
     },
 }
 
+# particao: crystal_system (AND entre secoes funciona para symmetry)
+CS = "results.material.symmetry.crystal_system"
+BUCKETS = ["tetragonal", "orthorhombic", "monoclinic", "cubic",
+           "trigonal", "hexagonal", "triclinic", "none"]
+
 EXCLUDE = [
     "quantities", "files", "writers", "viewers", "authors", "references",
     "datasets", "text_search_contents", "n_quantities", "nomad_version",
@@ -108,7 +116,7 @@ EXCLUDE = [
 ]
 
 
-def post(path, payload, token, timeout=300):
+def post(path, payload, token, timeout=600):
     req = urllib.request.Request(
         BASE + path, data=json.dumps(payload).encode(),
         headers={"Authorization": "Bearer " + token,
@@ -167,7 +175,6 @@ def parse_entry(e):
     sim = meth.get("simulation", {}) or {}
     dft = sim.get("dft", {}) or {}
 
-    # celula: results.material.topology[0].cell (a,b,c em m; angulos em rad)
     topo = mat.get("topology") or []
     cell = {}
     for t in topo:
@@ -229,6 +236,18 @@ def parse_entry(e):
     }
 
 
+def build_query(section, bucket):
+    """Query da secao + particao por crystal_system."""
+    spec = PASSES[section]
+    q = {"or": [{q_: {"gt": 0 if typ == "int" else -1e30}}
+                for name, (q_, typ) in spec.items()]}
+    if bucket == "none":
+        q = {"and": [q, {"not": {CS: {"any": BUCKETS[:-1]}}}]}
+    elif bucket:
+        q = {"and": [q, {CS: bucket}]}
+    return q
+
+
 def fetch_page(token, query, page_after=None, page_size=1000):
     payload = {"query": query,
                "pagination": {"page_size": page_size},
@@ -239,10 +258,7 @@ def fetch_page(token, query, page_after=None, page_size=1000):
 
 
 def aggregate_by_formula(rows):
-    """Uma linha por formula: vence a entrada com mais propriedades preenchidas.
-
-    O canonical e uma linha por formula (o gate exige formula_duplicada = 0).
-    """
+    """Uma linha por formula: vence a entrada com mais propriedades preenchidas."""
     best = {}
     for r in rows:
         f = r.get("formula_reduced") or ""
@@ -260,11 +276,11 @@ def aggregate_by_formula(rows):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--window", type=int, default=20000)
-    ap.add_argument("--shard", default="0/1")
+    ap.add_argument("--bucket", default="all",
+                    help="crystal_system ou 'all' (todas as particoes)")
+    ap.add_argument("--sections", default="all")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--page-size", type=int, default=1000)
-    ap.add_argument("--sections", default="",
-                    help="lista separada por virgula; vazio = todas")
     ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument("--repo", default=REPO)
     args = ap.parse_args()
@@ -273,16 +289,18 @@ def main():
     if not token:
         log.error("NOMAD_TOKEN nao definido")
         return 2
-    shard_i, shard_n = (int(x) for x in args.shard.split("/"))
-    if not (0 <= shard_i < shard_n):
-        log.error("shard invalido %s", args.shard)
-        return 2
 
-    sections = ([s.strip() for s in args.sections.split(",") if s.strip()]
-                if args.sections else list(PASSES))
+    sections = (list(PASSES) if args.sections == "all"
+                else [s.strip() for s in args.sections.split(",") if s.strip()])
+    buckets = (BUCKETS if args.bucket == "all"
+               else [b.strip() for b in args.bucket.split(",") if b.strip()])
     for s in sections:
         if s not in PASSES:
             log.error("secao desconhecida: %s", s)
+            return 2
+    for b in buckets:
+        if b not in BUCKETS:
+            log.error("bucket desconhecido: %s", b)
             return 2
 
     from huggingface_hub import HfApi
@@ -295,55 +313,49 @@ def main():
         log.warning("list_repo_files falhou: %s", str(e)[:120])
 
     t0 = time.monotonic()
-    log.info("inicio nomad shard=%d/%d window=%d sections=%s",
-             shard_i, shard_n, args.window, sections)
+    log.info("inicio nomad sections=%s buckets=%s window=%d",
+             sections, buckets, args.window)
 
     for sec in sections:
-        spec = PASSES[sec]
-        # query: OR dentro da mesma secao. O AND entre secoes falha em
-        # silencio (band_gap + n_sites = 3) e o AND das 4 quantidades da
-        # secao electronic da 0 (exige todas presentes). O OR da 6,72 M.
-        query = {"or": [{q: {"gt": 0 if typ == "int" else -1e30}}
-                        for name, (q, typ) in spec.items()]}
+        for bucket in buckets:
+            query = build_query(sec, bucket)
+            buf, n_rows, win = [], 0, 0
+            page_after, page_i, total = None, 0, None
 
-        buf, n_rows, win = [], 0, 0
-        page_after, page_i, total = None, 0, None
+            def flush():
+                nonlocal buf, win
+                if not buf:
+                    return
+                agg = aggregate_by_formula(buf)
+                name = "part-%s-%s-s00-%04d.parquet" % (sec, bucket, win)
+                path_in_repo = "parts/" + SOURCE + "/" + name
+                if args.skip_existing and path_in_repo in have:
+                    log.info("janela %s ja existe, pulando", name)
+                else:
+                    df = pd.DataFrame(agg)
+                    p = "/tmp/" + name
+                    df.to_parquet(p, index=False, compression="zstd")
+                    api.upload_file(path_or_fileobj=p, path_in_repo=path_in_repo,
+                                    repo_id=args.repo, repo_type="dataset",
+                                    commit_message="ingest nomad " + name)
+                    log.info("parte %s linhas=%d (de %d entradas) enviada",
+                             name, len(df), len(buf))
+                buf = []
+                win += 1
 
-        def flush():
-            nonlocal buf, win
-            if not buf:
-                return
-            agg = aggregate_by_formula(buf)
-            name = "part-%s-s%02d-%04d.parquet" % (sec, shard_i, win)
-            path_in_repo = "parts/" + SOURCE + "/" + name
-            if args.skip_existing and path_in_repo in have:
-                log.info("janela %s ja existe, pulando", name)
-            else:
-                df = pd.DataFrame(agg)
-                p = "/tmp/" + name
-                df.to_parquet(p, index=False, compression="zstd")
-                api.upload_file(path_or_fileobj=p, path_in_repo=path_in_repo,
-                                repo_id=args.repo, repo_type="dataset",
-                                commit_message="ingest nomad " + name)
-                log.info("parte %s linhas=%d (de %d entradas) enviada",
-                         name, len(df), len(buf))
-            buf = []
-            win += 1
-
-        while True:
-            try:
-                d = fetch_page(token, query, page_after, args.page_size)
-            except urllib.error.HTTPError as e:
-                log.error("HTTP %s sec=%s pagina=%d: %s", e.code, sec,
-                          page_i, e.read().decode()[:200])
-                break
-            if total is None:
-                total = d["pagination"]["total"]
-                log.info("sec=%s total=%d", sec, total)
-            data = d.get("data") or []
-            if not data:
-                break
-            if page_i % shard_n == shard_i:
+            while True:
+                try:
+                    d = fetch_page(token, query, page_after, args.page_size)
+                except urllib.error.HTTPError as e:
+                    log.error("HTTP %s sec=%s bucket=%s pagina=%d: %s", e.code,
+                              sec, bucket, page_i, e.read().decode()[:200])
+                    break
+                if total is None:
+                    total = d["pagination"]["total"]
+                    log.info("sec=%s bucket=%s total=%d", sec, bucket, total)
+                data = d.get("data") or []
+                if not data:
+                    break
                 for e in data:
                     buf.append(parse_entry(e))
                     n_rows += 1
@@ -351,17 +363,19 @@ def main():
                         flush()
                         if args.limit and n_rows >= args.limit:
                             break
-            page_i += 1
-            page_after = d["pagination"].get("next_page_after_value")
-            if page_i % 10 == 0:
-                log.info("sec=%s pagina=%d linhas=%d janelas=%d %.0fs",
-                         sec, page_i, n_rows, win, time.monotonic() - t0)
-            if args.limit and n_rows >= args.limit:
-                break
-            if not page_after:
-                break
-        flush()
-        log.info("sec=%s concluida linhas=%d janelas=%d", sec, n_rows, win)
+                page_i += 1
+                page_after = d["pagination"].get("next_page_after_value")
+                if page_i % 10 == 0:
+                    log.info("sec=%s bucket=%s pagina=%d linhas=%d janelas=%d %.0fs",
+                             sec, bucket, page_i, n_rows, win,
+                             time.monotonic() - t0)
+                if args.limit and n_rows >= args.limit:
+                    break
+                if not page_after:
+                    break
+            flush()
+            log.info("sec=%s bucket=%s concluida linhas=%d janelas=%d",
+                     sec, bucket, n_rows, win)
 
     log.info("concluido em %.0fs", time.monotonic() - t0)
 
