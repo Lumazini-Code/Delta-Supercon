@@ -1020,3 +1020,25 @@ bases=[0.525, 0.682, 0.601, 0.44] (419 s).
 Licao: o guardrail de loss nao finita e o que transforma "nan silencioso" em
 erro localizavel (epoca, shard, step) -- sem ele o treino seguiria com pesos
 nan ate o fim.
+
+## NOMAD: 502 esporadico do nginx mata o bucket (2026-12-26)
+
+O nginx do NOMAD devolve **502 esporadico** no `/entries/query`. Sem retry, um
+502 matava o bucket no meio: o laco fazia `break` e o Job terminava
+**COMPLETED** com o bucket incompleto. Medido: `structure-cubic` parou em
+2,26 M de 3,36 M (pagina 2260) e o log dizia `concluida`.
+
+Corrigido em `job_nomad.py` (commit `2559546`):
+- `post()`: 8 tentativas com backoff exponencial (5 s .. 300 s) em 5xx/429/rede;
+  4xx (menos 429) sobe na hora.
+- laco: falha depois dos retries marca o bucket como **INCOMPLETO**, grava o
+  cursor (que ja aponta para a proxima pagina) e o Job sai com codigo 1.
+
+**Como saber o que falta**: o cursor `parts/nomad/cursor-<secao>-<bucket>.json`
+com `page_after` nao nulo = bucket incompleto. Em 2026-12-26 eram 9:
+electronic-cubic/orthorhombic/trigonal, geometry-cubic/trigonal,
+structure-cubic/hexagonal/none/tetragonal. Relancar com `--skip-existing`
+retoma do cursor.
+
+**Estado do ingest (2026-12-26 10:35)**: 1.207 partes em `parts/nomad/`
+(electronic 295, geometry 425, structure 480, mechanical 7).
