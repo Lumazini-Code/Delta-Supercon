@@ -1042,3 +1042,30 @@ retoma do cursor.
 
 **Estado do ingest (2026-12-26 10:35)**: 1.207 partes em `parts/nomad/`
 (electronic 295, geometry 425, structure 480, mechanical 7).
+
+## COD archive e AFLOW: as rotas em massa nao destravam nada (2026-12-26)
+
+Testado a pedido do usuario (rotas alternativas de acesso em massa):
+
+**COD**
+- `rsync://www.crystallography.net/cif/` (porta 873): **bloqueado** — timeout TCP
+  de qualquer IP (local e HF Job).
+- `http://www.crystallography.net/archives/cod-cifs-mysql.txz`: **funciona** —
+  18.481.345.940 bytes (18,5 GB), HTTP 200, `Accept-Ranges: bytes`, range
+  request 206 a ~1 MB/s (2 MB em 2 s).
+- Mas o COD tem **535.110 entradas** (home, 2026-12-23) e ja temos **529.641
+  linhas / 399.004 formulas** em 81 partes (`parts/cod/`) — ~99% das entradas.
+  O archive destravaria ~1% (5,5 mil entradas) por 18,5 GB: nao vale.
+- O gargalo do COD nunca foi o acesso, era a taxa (handshake TLS), ja resolvida
+  com keep-alive (3,21 CIF/s por shard).
+
+**AFLOW**
+- `aflowlib.duke.edu/AFLOWDATA/...` (http e https): **timeout TCP 443** de
+  qualquer IP (local e HF Job). Nao e bloqueio de IP local.
+- AFLUX (`aflowlib.duke.edu/search/API/`): timeout. `aflow.org`: timeout.
+- Ja temos 22 partes do AFLOW (10.775 formulas).
+
+**O que isso nao resolve**: os 13.138 supercondutores sem CIF. Medido antes:
+COD cobre **0** deles por formula exata e AFLOW **0**. (101 de 200 tem os
+mesmos elementos no COD, mas sao composicoes dopadas nao-estequiometricas do
+3dsc_icsd — nao a mesma formula, e o canonical e uma linha por formula.)
