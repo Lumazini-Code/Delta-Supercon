@@ -378,16 +378,21 @@ class State:
         if df.empty:
             return 0
         if "has_cif" not in df.columns:
-            # Streaming: ler a coluna structure_cif de uma vez estouraria a
-            # memoria nas partes do COD (row group de 2,9 GB descomprimido).
-            flags = []
-            with opener() as fh:
-                for d in pq.ParquetFile(fh).iter_batches(
-                        batch_size=CIF_BATCH_ROWS,
-                        columns=["structure_cif"]):
-                    flags += [bool(c) for c in
-                              d.column(0).to_pylist()]
-            df["has_cif"] = np.array(flags[:len(df)], dtype=bool)
+            if "structure_cif" in have:
+                # Streaming: ler a coluna structure_cif de uma vez estouraria a
+                # memoria nas partes do COD (row group de 2,9 GB descomprimido).
+                flags = []
+                with opener() as fh:
+                    for d in pq.ParquetFile(fh).iter_batches(
+                            batch_size=CIF_BATCH_ROWS,
+                            columns=["structure_cif"]):
+                        flags += [bool(c) for c in
+                                  d.column(0).to_pylist()]
+                df["has_cif"] = np.array(flags[:len(df)], dtype=bool)
+            else:
+                # Fonte sem estrutura (NOMAD: so escalares de DFT). Sem a
+                # coluna, o fallback acima levantaria ArrowInvalid.
+                df["has_cif"] = np.zeros(len(df), dtype=bool)
 
         formulas = df["formula_reduced"].astype(str).to_numpy()
         ok = np.array([bool(f) and f != "nan" for f in formulas])
@@ -399,8 +404,11 @@ class State:
         src = df["source"].astype(str).to_numpy()[ok]
         prio = np.array([SOURCE_PRIORITY.get(s, DEFAULT_PRIORITY) for s in src],
                         dtype=np.int16)
-        tc = pd.to_numeric(df["Tc_K"], errors="coerce").to_numpy()[ok]
-        L = pd.to_numeric(df["Tc_censoring_L"], errors="coerce").to_numpy()[ok]
+        # Fonte sem rotulo de Tc (NOMAD) nao traz as colunas: NaN, nao erro.
+        tc = (pd.to_numeric(df["Tc_K"], errors="coerce").to_numpy()[ok]
+              if "Tc_K" in df.columns else np.full(len(ids), np.nan))
+        L = (pd.to_numeric(df["Tc_censoring_L"], errors="coerce").to_numpy()[ok]
+             if "Tc_censoring_L" in df.columns else np.full(len(ids), np.nan))
         sg = df["spacegroup"].astype(str).to_numpy()[ok] \
             if "spacegroup" in df.columns else np.array([""] * len(ids))
 

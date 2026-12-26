@@ -1069,3 +1069,40 @@ Testado a pedido do usuario (rotas alternativas de acesso em massa):
 COD cobre **0** deles por formula exata e AFLOW **0**. (101 de 200 tem os
 mesmos elementos no COD, mas sao composicoes dopadas nao-estequiometricas do
 3dsc_icsd — nao a mesma formula, e o canonical e uma linha por formula.)
+
+## NOMAD OPTIMADE: a estrutura existe, mas nao dos nossos supercondutores (2026-12-26)
+
+O ingest do NOMAD gravou **so escalares** (1.519 partes, 24,3 M linhas, 31
+cursores todos com `page_after: null`): `band_gap`, `n_sites`, `cell_volume`,
+`spacegroup`, `bulk/shear_modulus`, `final_energy_difference`. Nao ha coluna de
+estrutura — e nao e descuido: no `/entries/query` as posicoes atomicas e os
+`lattice_vectors` **nao sao searchable** (422), so existem no archive
+(~890 KB/entrada, rate-limited).
+
+**A outra porta**: `https://nomad-lab.eu/prod/v1/optimade/v1/structures` —
+aberto, sem auth, **18.858.693 estruturas** com `lattice_vectors`,
+`cartesian_site_positions`, `species_at_sites`, `nsites` (da para montar CIF).
+Filtros que funcionam: `elements HAS ALL "Nb","Sn" AND nelements=2` e
+`chemical_formula_reduced="BaO3Ti"` (convencao **alfabetica**, nao Hill).
+Armadilha: formula inexistente devolve **500 TypeError** (`data_available: 0`),
+nao lista vazia — 500 aqui significa "nao encontrado".
+
+**A cobertura e que nao fecha** (medido nos 13.138 supercondutores sem CIF do
+canonical): 12.262 (93,3%) tem estequiometria **nao inteira** (dopada:
+`Ba1.99Y1Cu2.847Ag0.153O6.7`) e nao podem casar com estrutura DFT
+estequiometrica. Das 876 inteiras, amostra de 80 deu **2 com match exato**
+(~2,5%). Com os mesmos elementos e qualquer estequiometria: 40 de 53 (75%) —
+mas e outro composto (`Ba2YCu3O7` vs `Ba2YCuO8`), nao serve.
+
+Conclusao: o NOMAD destravaria ~20-25 estruturas, nao 13 mil. Mesmo veredito do
+COD e do AFLOW (0 de 200 por formula exata). O gargalo e a dopagem dos rotulos
+experimentais, nao a fonte.
+
+## Merge: partes sem has_cif/Tc_K (2026-12-26)
+
+O `merge_datasets.py` quebrava nas partes do NOMAD por dois acessos
+incondicionais, corrigidos:
+- o fallback de `has_cif` lia `structure_cif` (ausente no NOMAD) ->
+  `ArrowInvalid`. Agora, sem `structure_cif`, `has_cif = False`;
+- `Tc_K` e `Tc_censoring_L` eram lidos sem checar existencia -> `KeyError`.
+  Agora viram `NaN` quando a coluna nao existe.
