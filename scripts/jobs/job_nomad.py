@@ -116,13 +116,37 @@ EXCLUDE = [
 ]
 
 
-def post(path, payload, token, timeout=600):
-    req = urllib.request.Request(
-        BASE + path, data=json.dumps(payload).encode(),
-        headers={"Authorization": "Bearer " + token,
-                 "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+def post(path, payload, token, timeout=600, retries=8):
+    """POST com retry: o nginx do NOMAD devolve 502/503/504 esporadico.
+
+    Sem retry um 502 transitorio mata o bucket no meio: o laco faz break e o
+    Job termina como COMPLETED com o bucket incompleto (medido em 2026-12-26:
+    structure-cubic parou em 2,26 M de 3,36 M na pagina 2260).
+    """
+    last = None
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(
+            BASE + path, data=json.dumps(payload).encode(),
+            headers={"Authorization": "Bearer " + token,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code < 500 and e.code != 429:
+                raise
+            wait = min(300, 5 * 2 ** (attempt - 1))
+            log.warning("HTTP %s em %s (tentativa %d/%d), esperando %ds",
+                        e.code, path, attempt, retries, wait)
+            time.sleep(wait)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+            wait = min(300, 5 * 2 ** (attempt - 1))
+            log.warning("rede em %s (tentativa %d/%d): %s, esperando %ds",
+                        path, attempt, retries, str(e)[:120], wait)
+            time.sleep(wait)
+    raise last
 
 
 def _get(d, *keys, default=None):
@@ -316,6 +340,7 @@ def main():
         log.warning("list_repo_files falhou: %s", str(e)[:120])
 
     t0 = time.monotonic()
+    failed = []
     log.info("inicio nomad sections=%s buckets=%s window=%d",
              sections, buckets, args.window)
 
@@ -414,12 +439,17 @@ def main():
                 if force or len(pending) >= args.commit_every:
                     commit_pending()
 
+            incomplete = False
             while True:
                 try:
                     d = fetch_page(token, query, page_after, args.page_size)
-                except urllib.error.HTTPError as e:
-                    log.error("HTTP %s sec=%s bucket=%s pagina=%d: %s", e.code,
-                              sec, bucket, page_i, e.read().decode()[:200])
+                except Exception as e:
+                    # depois dos retries do post(): o bucket fica INCOMPLETO.
+                    # O cursor ja gravado aponta para a proxima pagina, entao
+                    # o relancamento com --skip-existing retoma daqui.
+                    log.error("FALHA sec=%s bucket=%s pagina=%d: %s",
+                              sec, bucket, page_i, str(e)[:200])
+                    incomplete = True
                     break
                 if total is None:
                     total = d["pagination"]["total"]
@@ -446,9 +476,19 @@ def main():
                 if not page_after:
                     break
             flush(force=True)
-            log.info("sec=%s bucket=%s concluida linhas=%d janelas=%d",
-                     sec, bucket, n_rows, win)
+            if incomplete:
+                log.error("sec=%s bucket=%s INCOMPLETO linhas=%d janelas=%d "
+                          "(retomar com --skip-existing)", sec, bucket,
+                          n_rows, win)
+                failed.append("%s-%s" % (sec, bucket))
+            else:
+                log.info("sec=%s bucket=%s concluida linhas=%d janelas=%d",
+                         sec, bucket, n_rows, win)
 
+    if failed:
+        log.error("concluido com %d bucket(s) INCOMPLETO(s): %s (%.0fs)",
+                  len(failed), failed, time.monotonic() - t0)
+        return 1
     log.info("concluido em %.0fs", time.monotonic() - t0)
 
 
